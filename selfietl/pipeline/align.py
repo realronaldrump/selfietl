@@ -35,6 +35,7 @@ def align_project(
         raise RuntimeError("Canonical face has not been computed")
     canonical_path = Path(project["canonical_landmarks_path"])
     target_landmarks, target_size = canonical_pixels(canonical_path)
+    canonical_mtime = canonical_path.stat().st_mtime_ns
     rows = db.fetchall(
         """
         SELECT p.hash, p.path, p.landmarks_path
@@ -53,7 +54,11 @@ def align_project(
         if cancel_check:
             cancel_check()
         output = aligned_path(config, row["hash"])
-        if output.exists() and not force:
+        points_path = config.aligned_landmarks_dir / f"{row['hash']}.npz"
+        if (
+            not force and output.exists() and points_path.exists()
+            and min(output.stat().st_mtime_ns, points_path.stat().st_mtime_ns) >= canonical_mtime
+        ):
             skipped += 1
             continue
         if progress:
@@ -65,7 +70,7 @@ def align_project(
                 target_landmarks=target_landmarks,
                 target_size=target_size,
                 output_path=output,
-                aligned_landmarks_path=config.aligned_landmarks_dir / f"{row['hash']}.npz",
+                aligned_landmarks_path=points_path,
                 mode=mode,
                 quality=config.alignment.output_quality,
                 preserve_exif=config.alignment.preserve_exif,

@@ -236,6 +236,7 @@ def _detect_with_mediapipe(path: Path, config: AppConfig, face_mesh=None) -> Det
 
     try:
         with open_oriented_image(path) as image:
+            image_size = image.size
             resized, _ = _resize_for_detection(np.asarray(image.convert("RGB")), config.detection.max_detection_side)
 
         faces = _process_mediapipe_faces(face_mesh, resized)
@@ -251,7 +252,7 @@ def _detect_with_mediapipe(path: Path, config: AppConfig, face_mesh=None) -> Det
         ranked_faces.sort(key=lambda item: item[0], reverse=True)
         _, landmarks, bbox = ranked_faces[0]
         warnings = ["multiple_faces_largest_selected"] if len(ranked_faces) > 1 else []
-        metrics = landmark_metrics(landmarks)
+        metrics = landmark_metrics(landmarks[:, :2] * image_size)
         return DetectionResult(
             landmarks=landmarks,
             bbox=bbox,
@@ -320,8 +321,9 @@ def _detect_with_opencv(path: Path, config: AppConfig) -> DetectionResult:
         return _empty_result([f"opencv_failed:{exc.__class__.__name__}"], "opencv")
 
 
-def landmark_metrics(landmarks: np.ndarray) -> dict:
-    pts = np.asarray(landmarks, dtype=np.float64)
+def landmark_metrics(pixel_points: np.ndarray) -> dict:
+    """Measure pose and openness in oriented image pixels, with equal units on both axes."""
+    pts = np.asarray(pixel_points, dtype=np.float64)
     left_outer = pts[33, :2]
     left_inner = pts[133, :2]
     right_outer = pts[263, :2]

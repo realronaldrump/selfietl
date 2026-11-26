@@ -9,6 +9,7 @@ from PIL import Image, ImageDraw
 
 from selfietl.config import AppConfig
 from selfietl.db import Database
+from selfietl.pipeline.detect import landmark_metrics
 from selfietl.pipeline.score import compute_quality_score
 
 Progress = Callable[[str, int, int, str], None]
@@ -105,7 +106,7 @@ def compute_canonical_face(
     rows = db.fetchall(
         """
         SELECT p.hash, p.landmarks_path, p.width, p.height, p.quality_score,
-               p.yaw, p.pitch, p.roll, p.eye_open_ratio, p.user_override
+               p.yaw, p.pitch, p.roll, p.eye_open_ratio, p.mouth_open_ratio
         FROM photos p
         JOIN project_photos pp ON pp.photo_hash = p.hash
         WHERE pp.project_id = ? AND p.landmarks_path IS NOT NULL AND p.skipped = 0
@@ -120,17 +121,27 @@ def compute_canonical_face(
     valid_rows = []
     hashes: list[str] = []
     sizes: list[tuple[int, int]] = []
+    measurements = []
     for row in rows:
         if cancel_check:
             cancel_check()
-        payload = np.load(row["landmarks_path"])
-        landmarks = np.asarray(payload["landmarks"], dtype=np.float64)[:, :2]
-        if landmarks.shape[0] < 3:
+        with np.load(row["landmarks_path"]) as payload:
+            landmarks = np.asarray(payload["landmarks"], dtype=np.float64)[:, :2]
+            size = payload["image_size"] if "image_size" in payload else (row["width"], row["height"])
+            confidence = float(payload["confidence"].item()) if "confidence" in payload else 1.0
+        width, height = int(size[0]), int(size[1])
+        if len(landmarks) < 3 or min(width, height) <= 0 or not np.isfinite(landmarks).all():
             continue
-        shapes.append(landmarks)
+
+        pixels = landmarks * (width, height)
+        # Use equal units on both axes and keep the face position relative to the
+        # image center when placing the reference on the median-sized canvas.
+        shapes.append((pixels - np.array([width, height]) / 2) / height)
+        pose = landmark_metrics(pixels) if len(pixels) >= 468 else row
+        measurements.append((confidence, pose))
         valid_rows.append(row)
         hashes.append(row["hash"])
-        sizes.append((int(row["width"]), int(row["height"])))
+        sizes.append((width, height))
 
     if not shapes:
         raise RuntimeError("Detected photos did not contain enough landmarks")
@@ -138,6 +149,8 @@ def compute_canonical_face(
     landmark_count = min(len(shape) for shape in shapes)
     shapes = [shape[:landmark_count] for shape in shapes]
 
+    target_size = tuple(np.median(sizes, axis=0).astype(int))
+    shapes = [shape * target_size[1] + np.asarray(target_size) / 2 for shape in shapes]
     reference = shapes[0]
     for _ in range(4):
         aligned = []
@@ -148,16 +161,12 @@ def compute_canonical_face(
             aligned.append(apply_transform(shape, matrix))
         reference = np.mean(np.stack(aligned), axis=0)
 
-    widths = np.array([size[0] for size in sizes], dtype=np.float64)
-    heights = np.array([size[1] for size in sizes], dtype=np.float64)
-    target_size = (int(np.median(widths)), int(np.median(heights)))
-
     canonical_dir = config.data_dir / "cache"
     canonical_dir.mkdir(parents=True, exist_ok=True)
     canonical_path = canonical_dir / f"canonical_project_{project_id}.npz"
     np.savez_compressed(
         canonical_path,
-        landmarks=reference.astype(np.float32),
+        landmarks=(reference / target_size).astype(np.float32),
         target_size=np.array(target_size, dtype=np.int32),
         hashes=np.array(hashes),
     )
@@ -180,32 +189,22 @@ def compute_canonical_face(
             if cancel_check:
                 cancel_check()
             zscore = max(0.0, float(zscores[idx]))
+            confidence, pose = measurements[idx]
             quality = compute_quality_score(
-                confidence=1.0,
-                yaw=row["yaw"],
-                pitch=row["pitch"],
-                roll=row["roll"],
-                eye_open_ratio=row["eye_open_ratio"],
+                confidence=confidence,
+                yaw=pose["yaw"],
+                pitch=pose["pitch"],
+                roll=pose["roll"],
+                eye_open_ratio=pose["eye_open_ratio"],
                 landmark_zscore=zscore,
                 config=config.quality,
             ).score
-            should_skip = quality < config.quality.threshold
-            reason = "low_quality"
-            if zscore > config.quality.landmark_zscore_threshold:
-                should_skip = True
-                reason = "landmark_outlier"
-            if row["user_override"]:
-                should_skip = False
-                reason = None
+            # Alignment measures the selected frames. It must not edit the selection.
             conn.execute(
-                """
-                UPDATE photos
-                SET quality_score = ?,
-                    skipped = CASE WHEN ? THEN 1 ELSE skipped END,
-                    skip_reason = CASE WHEN ? THEN ? ELSE skip_reason END
-                WHERE hash = ?
-                """,
-                (quality, should_skip, should_skip, reason, row["hash"]),
+                """UPDATE photos SET quality_score=?, yaw=?, pitch=?, roll=?,
+                          eye_open_ratio=?, mouth_open_ratio=? WHERE hash=?""",
+                (quality, pose["yaw"], pose["pitch"], pose["roll"], pose["eye_open_ratio"],
+                 pose["mouth_open_ratio"], row["hash"]),
             )
             if progress:
                 progress("canonical", idx + 1, len(valid_rows), "Updated landmark drift scores")
@@ -234,7 +233,7 @@ def canonical_pixels(canonical_path: str | Path) -> tuple[np.ndarray, tuple[int,
 
 
 def render_average_face(canonical_path: str | Path, output_path: str | Path, side: int = 900) -> Path:
-    landmarks, _ = load_canonical(canonical_path)
+    landmarks, _ = canonical_pixels(canonical_path)
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     image = Image.new("RGB", (side, side), (242, 239, 231))
@@ -260,7 +259,7 @@ def render_heatmap(
     output_path: str | Path,
     side: int = 900,
 ) -> Path:
-    canonical, _ = load_canonical(canonical_path)
+    canonical, _ = canonical_pixels(canonical_path)
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     image = Image.new("RGB", (side, side), (22, 24, 27))

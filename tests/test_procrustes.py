@@ -83,3 +83,34 @@ def test_compute_canonical_skips_invalid_and_trims_mixed_landmark_counts(tmp_pat
         assert payload["hashes"].tolist() == ["three", "four"]
     assert seen_confidences == [1.0, 1.0]
     assert db.fetchone("SELECT quality_score FROM photos WHERE hash = ?", ("invalid",))["quality_score"] == 0.25
+
+
+def test_mixed_crops_keep_inclusion_and_pixel_geometry_across_renders(tmp_path):
+    config = load_config(tmp_path / "home")
+    db = Database(config.db_path)
+    project = db.execute("INSERT INTO projects (name) VALUES ('mixed crops')")
+    rng = np.random.default_rng(8)
+    face = rng.uniform([-70, -100], [70, 100], size=(478, 2))
+    for idx in range(30):
+        # The first image is narrow, even though the median output is 3:4.
+        width = 540 if idx == 0 else 720
+        height = 960
+        points = face.copy()
+        if idx == 29:
+            points[152] += [90, 40]  # genuinely different landmark, still included by the owner
+        path = config.landmarks_dir / f"{idx}.npz"
+        np.savez(path, landmarks=points / [width, height] + 0.5, image_size=[width, height])
+        db.execute("""INSERT INTO photos (hash, path, captured_at, width, height, landmarks_path)
+                      VALUES (?, ?, ?, ?, ?, ?)""",
+                   (str(idx), str(tmp_path / f"{idx}.jpg"), f"2026-11-{idx + 1:02d}", width, height, str(path)))
+        db.execute("INSERT INTO project_photos (project_id, photo_hash) VALUES (?, ?)", (project, str(idx)))
+
+    for _ in range(2):
+        path = canonical.compute_canonical_face(db, config, project)
+        assert db.fetchone("SELECT COUNT(*) AS n FROM photos WHERE skipped")["n"] == 0
+        # The outlier still gets a quality score and both crops produce the same pose.
+        rows = db.fetchall("SELECT yaw,pitch,roll,eye_open_ratio FROM photos WHERE hash IN ('0','1') ORDER BY hash")
+        np.testing.assert_allclose(tuple(rows[0]), tuple(rows[1]), atol=0.001)
+        pixels, size = canonical.canonical_pixels(path)
+        assert size == (720, 960)
+        np.testing.assert_allclose(pixels[:100], face[:100] + [360, 480], atol=0.01)

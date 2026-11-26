@@ -44,7 +44,7 @@ DEFAULT_RENDER_CONFIG = {
 }
 
 logger = logging.getLogger("selfietl.scheduler")
-SIGNATURE_VERSION = 2
+SIGNATURE_VERSION = 3
 _SETTINGS_LOCK = threading.RLock()
 
 
@@ -241,12 +241,13 @@ def render_input_signature(
         "project_id": project_id,
         "render_config": render_config.model_dump(mode="json"),
         "alignment_config": config.alignment.model_dump(mode="json"),
+        "quality_config": config.quality.model_dump(mode="json"),
         "canonical_photos": [
             _signature_row(row, ["hash", "captured_at", "width", "height", "detected_at", "landmarks_path"])
             for row in canonical_rows
         ],
         "render_photos": [
-            _signature_row(row, ["hash", "captured_at", "quality_score"])
+            _signature_row(row, ["hash", "captured_at"])
             for row in render_rows
         ],
     }
@@ -532,10 +533,11 @@ def streak_summary(db: Database, project_id: int, today: date | None = None) -> 
     today = today or date.today()
     rows = db.fetchall(
         """
-        SELECT DISTINCT date(p.captured_at) AS d
+        SELECT date(p.captured_at) AS d, MAX(CASE WHEN p.skipped = 0 THEN 1 ELSE 0 END) AS included
         FROM photos p
         JOIN project_photos pp ON pp.photo_hash = p.hash
-        WHERE pp.project_id = ? AND p.skipped = 0
+        WHERE pp.project_id = ?
+        GROUP BY d
         ORDER BY d DESC
         """,
         (project_id,),
@@ -564,5 +566,6 @@ def streak_summary(db: Database, project_id: int, today: date | None = None) -> 
         "has_today": has_today,
         "streak": streak,
         "longest_streak": longest,
-        "total_days": len(day_set),
+        # Existing clients display total_days as their included-date count.
+        "total_days": sum(row["included"] for row in rows if row["d"]),
     }

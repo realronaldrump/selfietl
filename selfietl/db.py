@@ -172,11 +172,19 @@ class Database:
     def migrate(self) -> None:
         with sqlite3.connect(self.path) as conn:
             conn.executescript(SCHEMA)
+            conn.execute("BEGIN IMMEDIATE")
             _ensure_column(conn, "projects", "last_scanned_at", "TIMESTAMP")
             _ensure_column(conn, "face_shape_profiles", "trend_json", "TEXT")
             _ensure_column(conn, "face_shape_profiles", "trend_cache_key", "TEXT")
             _ensure_column(conn, "haircut_events", "evidence_json", "TEXT NOT NULL DEFAULT '{}'")
             _ensure_column(conn, "hair_exports", "media_revision", "TEXT")
+            if conn.execute("PRAGMA user_version").fetchone()[0] < 1:
+                # Old renders changed these rows automatically while comparing
+                # landmarks in different coordinate systems. Keep explicit choices.
+                conn.execute("""UPDATE photos SET skipped=0, skip_reason=NULL
+                                WHERE skipped=1 AND skip_reason='landmark_outlier' AND user_override=0""")
+                conn.execute("UPDATE projects SET canonical_landmarks_path=NULL")
+                conn.execute("PRAGMA user_version=1")
 
     def fetchone(self, query: str, params: tuple[Any, ...] = ()) -> sqlite3.Row | None:
         with self.connect() as conn:
