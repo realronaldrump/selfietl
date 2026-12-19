@@ -62,6 +62,7 @@ class PatchPhotoRequest(BaseModel):
     user_override: bool | None = None
     skip_reason: str | None = None
     captured_at: str | None = None
+    expected_captured_at: str | None = None
 
 
 class StartJobResponse(BaseModel):

@@ -244,6 +244,10 @@ class GatewayHandler(BaseHTTPRequestHandler):
             self._reply(200, b'{"ok":true}', cookie=server.session_cookie("", 0))
             return
         body = self.rfile.read(length) if length else None
+        if body is not None and len(body) != length:
+            self.close_connection = True
+            self._reply(408, b'{"detail":"Upload interrupted. Please retry."}')
+            return
         headers = {name: self.headers[name] for name in ("Content-Type", "Accept", "Range", "If-None-Match", "If-Modified-Since", "Last-Event-ID") if name in self.headers}
         target = server.upstream + "/" + self.path.lstrip("/")
         request = urllib.request.Request(target, data=body, method=self.command, headers=headers)

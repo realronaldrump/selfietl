@@ -1,5 +1,6 @@
 import http.client
 import json
+import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -22,7 +23,15 @@ def test_login_tickets_are_signed_expiring_and_single_use(tmp_path, monkeypatch)
 
 
 def test_gateway_protects_api_media_and_proxy_preserves_ranges(tmp_path):
+    uploads = []
+
     class Origin(BaseHTTPRequestHandler):
+        def do_POST(self):
+            uploads.append(self.rfile.read(int(self.headers["Content-Length"])))
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
         def do_GET(self):
             body = b"photo-data"
             self.send_response(206 if self.headers.get("Range") else 200)
@@ -57,6 +66,19 @@ def test_gateway_protects_api_media_and_proxy_preserves_ranges(tmp_path):
         status, _, content = request("GET", "/api/photos/hash/image", headers={"Cookie": session_cookie, "Range": "bytes=0-9"})
         assert status == 206 and content == b"photo-data"
         assert request("POST", "/api/capture", "{}", {"Cookie": session_cookie, "Origin": "https://evil.example"})[0] == 403
+        # A phone can disconnect halfway through a multipart upload. A short read
+        # must not be re-sent as a complete, smaller request to the capture API.
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+        conn.request("POST", "/api/capture", b"partial", {
+            "Host": "selfietl.example.com", "Cookie": session_cookie, "Content-Length": "200",
+        })
+        conn.sock.shutdown(socket.SHUT_WR)
+        response = conn.getresponse()
+        response.read()
+        conn.close()
+        assert response.status == 408
+        assert request("POST", "/api/capture", b"complete", {"Cookie": session_cookie})[0] == 200
+        assert uploads == [b"complete"]
         assert request("GET", "/api/projects", headers={"Host": "evil.example.com", "Cookie": session_cookie})[0] == 400
         assert request("POST", "/auth/session", body)[0] == 401
     finally:

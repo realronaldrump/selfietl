@@ -31,8 +31,21 @@ can keep the dated photos from a mixed selection. Library imports require a
 capture time recovered from the file or supplied in review. Single and batch
 APIs reject undated imports before processing, and folder scans report and
 skip undated files.
-Inbox writes also require a known capture time. A retry of a cataloged photo
-uses the saved catalog date so a date edit is retained. Date edits invalidate
+Inbox writes also require a known capture time. Processing a cataloged file
+again preserves its saved date. Uploading the same bytes for the same day
+is a duplicate. On a different day the single upload job reports a failure
+with `date_conflict`, the existing `captured_at`, and `requested_captured_at`
+in its result. Batch results count these separately as `date_conflicts`.
+In either case the user can keep the existing date or move the original
+with `PATCH /api/photos/{hash}`, supplying the old `expected_captured_at` and
+the desired `captured_at`. A stale confirmation returns 409 unless the
+requested correction has already been applied.
+
+When moving the only active photo off a day, the most recently imported
+available take automatically displaced on that day becomes active again.
+Moving an automatically displaced take to a day without an active photo
+also restores it. Manual exclusions and quality flags remain in place.
+Date edits invalidate
 cached images containing the old date label; analysis and video fingerprints
 also include the capture time. Render range validation and filtering compare
 these same local capture times.

@@ -45,6 +45,8 @@ type BatchPhotoResult = {
   filename?: string;
   hash?: string;
   captured_at?: string;
+  date_conflict?: boolean;
+  requested_captured_at?: string;
   skipped?: boolean;
   skip_reason?: string | null;
   quality_score?: number | null;
@@ -590,6 +592,9 @@ function ResultStep({
   const isRunning = !job || ["queued", "running"].includes(job.status);
   const isDone = job?.status === "done";
   const isProblem = job?.status === "failed" || job?.status === "cancelled";
+  const [choices, setChoices] = useState<Record<string, string>>({});
+  const conflicts = result.photos.filter((photo) => photo.date_conflict && photo.hash && !choices[photo.hash]);
+  const needsReview = conflicts.length > 0;
   const duplicates = result.duplicates ?? result.photos.filter((photo) => photo.duplicate_of && !photo.error).length;
   const saved = Math.max(0, result.succeeded - duplicates);
   const flagged = result.photos.filter((photo) => photo.skipped && !photo.error && !photo.duplicate_of).length;
@@ -629,18 +634,24 @@ function ResultStep({
         {isDone ? (
           <div>
             <div className="flex items-center gap-2">
-              {failed ? <AlertTriangle className="h-5 w-5 text-coral" /> : <CheckCircle2 className="h-5 w-5 text-teal" />}
-              <h3 className="text-lg font-black text-ink">{failed ? "Upload finished with issues" : "Photos added"}</h3>
+              {failed || needsReview ? <AlertTriangle className="h-5 w-5 text-coral" /> : <CheckCircle2 className="h-5 w-5 text-teal" />}
+              <h3 className="text-lg font-black text-ink">
+                {needsReview ? "Check photo dates" : failed ? "Upload finished with issues" : saved ? "Photos added" : "Import complete"}
+              </h3>
             </div>
             <div className="mt-3 flex flex-wrap gap-2">
-              <Badge tone="good">{saved} saved</Badge>
+              {saved > 0 ? <Badge tone="good">{saved} saved</Badge> : null}
               {duplicates ? <Badge tone="warn">{duplicates} duplicate{duplicates === 1 ? "" : "s"}</Badge> : null}
               {flagged ? <Badge tone="warn">{flagged} flagged</Badge> : null}
               {failed ? <Badge tone="bad">{failed} failed</Badge> : null}
             </div>
             <div className="mt-4 space-y-2">
               {result.photos.map((photo, index) => (
-                <ResultRow key={`${photo.hash ?? photo.filename ?? "photo"}-${index}`} photo={photo} />
+                photo.date_conflict && photo.hash && photo.captured_at && photo.requested_captured_at ? (
+                  <DateChoice key={index} hash={photo.hash} saved={photo.captured_at} requested={photo.requested_captured_at}
+                    preview={items[photo.index ?? index]?.previewUrl} chosen={choices[photo.hash]}
+                    onChoose={(date) => setChoices((prior) => ({ ...prior, [photo.hash!]: date }))} />
+                ) : <ResultRow key={index} photo={photo} />
               ))}
             </div>
             <div className="mt-4 grid grid-cols-1 gap-2">
@@ -676,6 +687,40 @@ function ResultStep({
           </div>
         ) : null}
       </Panel>
+    </div>
+  );
+}
+
+function DateChoice({ hash, saved, requested, preview, chosen, onChoose }: {
+  hash: string; saved: string; requested: string; preview?: string; chosen?: string; onChoose: (date: string) => void;
+}) {
+  const queryClient = useQueryClient();
+  const move = useMutation({
+    mutationFn: () => api.patchPhoto(hash, { captured_at: requested, expected_captured_at: saved }),
+    onSuccess: (photo) => {
+      onChoose(photo.captured_at);
+      void queryClient.invalidateQueries();
+    },
+  });
+  return (
+    <div className="space-y-2 rounded-md border border-ink/10 bg-white p-3">
+      <div className="flex items-center gap-3">
+        {preview ? <img src={preview} alt="" className="h-14 w-12 rounded object-cover" /> : null}
+        <div className="text-sm font-bold">
+          {chosen ? (
+            <><div>{chosen === saved ? "Date kept" : "Date updated"}</div>{formatAssignedDate(chosen)}</>
+          ) : (
+            <>This photo is already saved on {formatAssignedDate(saved)}. Which date should it use?</>
+          )}
+        </div>
+      </div>
+      {!chosen ? (
+        <div className="grid gap-2">
+          <Button disabled={move.isPending} onClick={() => move.mutate()}>Move to {formatAssignedDate(requested)}</Button>
+          <Button disabled={move.isPending} variant="secondary" onClick={() => onChoose(saved)}>Keep {formatAssignedDate(saved)}</Button>
+          {move.error ? <p role="alert" className="text-sm text-coral">{move.error.message}</p> : null}
+        </div>
+      ) : null}
     </div>
   );
 }

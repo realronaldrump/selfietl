@@ -487,7 +487,7 @@ export const api = {
   },
   patchPhoto: (
     hash: string,
-    payload: { skipped?: boolean; user_override?: boolean; skip_reason?: string | null; captured_at?: string | null },
+    payload: { skipped?: boolean; user_override?: boolean; skip_reason?: string | null; captured_at?: string | null; expected_captured_at?: string },
   ) =>
     fetchJson<Photo>(`/api/photos/${hash}`, { method: "PATCH", body: JSON.stringify(payload) }),
   stats: (projectId: number) => fetchJson(`/api/projects/${projectId}/stats`),

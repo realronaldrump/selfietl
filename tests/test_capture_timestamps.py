@@ -72,7 +72,7 @@ def capture_client(tmp_path, monkeypatch):
         yield client, app.state.db, config, source.read_bytes()
 
 
-def completed_capture(client, response):
+def finished_job(client, response):
     assert response.status_code == 200, response.text
     job_id = response.json()["job_id"]
     for _ in range(200):
@@ -80,8 +80,95 @@ def completed_capture(client, response):
         if job["status"] not in {"queued", "running"}:
             break
         time.sleep(0.01)
+    return job
+
+
+def completed_capture(client, response):
+    job = finished_job(client, response)
     assert job["status"] == "done", job
     return job["result"]
+
+
+@pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])
+def test_exact_reimport_on_different_day_requires_a_date_choice(capture_client, batch):
+    client, db, config, contents = capture_client
+    original = "2026-11-28 23:27:12"
+    corrected = "2026-11-27T15:00:00-07:00"
+    photo = ("photo.jpg", contents, "image/jpeg")
+    first = completed_capture(client, client.post(
+        "/api/capture", params={"captured_at": original}, files={"file": photo},
+    ))
+    if batch:
+        batch_result = completed_capture(client, client.post(
+            "/api/capture/batch", files=[("files", photo)],
+            data={"metadata": json.dumps([{"captured_at": corrected}])},
+        ))
+        assert batch_result["date_conflicts"] == 1
+        assert batch_result["succeeded"] == 0
+        result = batch_result["photos"][0]
+    else:
+        job = finished_job(client, client.post(
+            "/api/capture", params={"captured_at": corrected}, files={"file": photo},
+        ))
+        assert job["status"] == "failed"
+        assert "2026-11-28" in job["error"] and "2026-11-27" in job["error"]
+        result = job["result"]
+    assert result["date_conflict"] is True
+    assert result["duplicate_of"] == first["hash"]
+    assert result["captured_at"] == original
+    assert result["requested_captured_at"] == "2026-11-27 15:00:00"
+    assert list(config.inbox_dir.iterdir()) == [Path(first["path"])]
+    assert db.fetchone("SELECT count(*) AS n FROM photos")["n"] == 1
+    assert client.get("/api/photos/by-date/2026-11-27").json()["photos"] == []
+
+    # A user-confirmed correction must survive a retry from a stale queue.
+    url = "/api/photos/" + first["hash"]
+    change = {"expected_captured_at": original, "captured_at": corrected}
+    for _ in range(2):
+        assert client.patch(url, json=change).status_code == 200
+    assert client.patch(url, json={**change, "captured_at": "2026-11-26T18:00:00"}).status_code == 409
+    retry = completed_capture(client, client.post(
+        "/api/capture", params={"captured_at": corrected}, files={"file": photo},
+    ))
+    assert retry["duplicate_of"] == first["hash"]
+    assert retry["captured_at"] == "2026-11-27 15:00:00"
+    assert not retry.get("date_conflict")
+    assert retry["skip_reason"] == "duplicate_upload"
+    assert retry["existing_skip_reason"] == "no_face_detected"
+    assert len(list(config.inbox_dir.iterdir())) == 1
+
+
+@pytest.mark.parametrize("moving_replaced", [False, True])
+def test_date_correction_recovers_only_displaced_take_on_empty_day(capture_client, moving_replaced):
+    client, db, config, contents = capture_client
+    project = create_project(db, "Test", str(config.inbox_dir))
+    for index, (key, reason, override) in enumerate([
+        ("first", "replaced_by_newer_capture", 0),
+        ("earlier", "replaced_by_newer_capture", 0),
+        ("manual", "replaced_by_newer_capture", 1),
+        ("excluded", "user_skipped", 0),
+        ("bad", "low_quality", 0),
+        ("last", None, 0),
+    ]):
+        path = config.inbox_dir / f"{key}.jpg"
+        path.write_bytes(contents)
+        db.execute(
+            "INSERT INTO photos (hash,path,captured_at,skipped,skip_reason,user_override) VALUES (?,?,?,?,?,?)",
+            (key, str(path), f"2026-11-28 23:27:1{index}", int(bool(reason)), reason, override),
+        )
+        db.execute("INSERT INTO project_photos (project_id,photo_hash,added_at) VALUES (?,?,?)",
+                   (project, key, f"2026-12-19 12:00:0{index}"))
+    moved, stayed = ("earlier", "last") if moving_replaced else ("last", "earlier")
+    response = client.patch("/api/photos/" + moved, json={"captured_at": "2026-11-27T15:00:00-07:00"})
+    assert response.status_code == 200
+    assert response.json()["skipped"] is False
+    days = client.get("/api/calendar?start=2026-11-27&end=2026-11-28").json()["days"]
+    assert [(d["date"], d["hash"], d["has_active"]) for d in days] == [
+        ("2026-11-27", moved, True), ("2026-11-28", stayed, True),
+    ]
+    assert {r["hash"] for r in db.fetchall("SELECT hash FROM photos WHERE skipped=0")} == {moved, stayed}
+    assert db.fetchone("SELECT user_override FROM photos WHERE hash=?", (stayed,))[0] == 0
+    assert db.fetchone("SELECT user_override FROM photos WHERE hash='manual'")[0] == 1
 
 
 @pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])

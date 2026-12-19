@@ -1,14 +1,18 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { api, type CapturePreviewItem } from "@/api/client";
+import { api, type CapturePreviewItem, type Photo } from "@/api/client";
 import { Capture } from "@/pages/Capture";
 
-vi.mock("@/api/client", () => ({ api: { previewCapture: vi.fn(), captureBatch: vi.fn() } }));
-vi.mock("@/hooks/useJobEvents", () => ({ useJobEvents: () => null }));
+const jobs = vi.hoisted(() => ({ result: null as object | null }));
+vi.mock("@/api/client", () => ({ api: { previewCapture: vi.fn(), captureBatch: vi.fn(), patchPhoto: vi.fn() } }));
+vi.mock("@/hooks/useJobEvents", () => ({
+  useJobEvents: (id: string | null) => id && jobs.result ? { status: "done", result: jobs.result } : null,
+}));
 
 beforeEach(() => {
   vi.clearAllMocks();
+  jobs.result = null;
   Object.defineProperty(URL, "createObjectURL", { configurable: true, value: vi.fn(() => "blob:photo") });
   Object.defineProperty(URL, "revokeObjectURL", { configurable: true, value: vi.fn() });
   vi.mocked(api.captureBatch).mockResolvedValue({ job_id: "job", status_url: "/api/jobs/job", events_url: "/api/jobs/job/events" });
@@ -34,6 +38,31 @@ function choosePhotos(files = [new File(["photo"], "photo.jpg", { type: "image/j
 }
 
 describe("Capture dates", () => {
+  it.each(["Move", "Keep"])("lets a duplicate on a different day be resolved with %s", async (choice) => {
+    const requested = "2026-11-27 15:00:00";
+    const saved = "2026-11-28 23:27:12";
+    vi.mocked(api.previewCapture).mockResolvedValue({ items: [preview(requested)] });
+    jobs.result = {
+      succeeded: 0, failed: 0, duplicates: 0, date_conflicts: 1,
+      photos: [{ hash: "abc", duplicate_of: "abc", date_conflict: true, captured_at: saved, requested_captured_at: requested }],
+    };
+    vi.mocked(api.patchPhoto).mockResolvedValue({ hash: "abc", captured_at: requested } as Photo);
+    choosePhotos();
+    await screen.findByText("Metadata ready");
+    fireEvent.click(screen.getByRole("button", { name: "Use this photo" }));
+    await screen.findByText("Check photo dates");
+    expect(api.patchPhoto).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: /Keep Nov 28/ })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: new RegExp(choice + " .*Nov") }));
+    await screen.findByText(choice === "Move" ? "Date updated" : "Date kept");
+    if (choice === "Move") {
+      expect(api.patchPhoto).toHaveBeenCalledWith("abc", { captured_at: requested, expected_captured_at: saved });
+    } else {
+      expect(api.patchPhoto).not.toHaveBeenCalled();
+    }
+    expect(screen.queryByText("Check photo dates")).not.toBeInTheDocument();
+  });
+
   it("requires the original date when metadata has no timestamp", async () => {
     vi.mocked(api.previewCapture).mockResolvedValue({ items: [preview(null)] });
     choosePhotos();

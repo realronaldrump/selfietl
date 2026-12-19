@@ -462,9 +462,14 @@ def _duplicate_upload_result(match: dict, config: AppConfig, meta: dict, source_
     if duplicate_warning not in warnings:
         warnings.append(duplicate_warning)
     captured_at = _row_datetime(match.get("captured_at")) or meta["captured_at"]
+    requested = meta["captured_at"]
+    date_conflict = match["reason"] == "exact_file" and captured_at.date() != requested.date()
     return {
         "hash": photo_hash,
         "captured_at": captured_at.isoformat(sep=" "),
+        "requested_captured_at": requested.isoformat(sep=" "),
+        "date_conflict": date_conflict,
+        "existing_skip_reason": match.get("skip_reason") if match.get("skipped") else None,
         "skipped": True,
         "skip_reason": DUPLICATE_SKIP_REASON,
         "duplicate_of": photo_hash,

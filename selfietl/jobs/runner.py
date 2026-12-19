@@ -18,6 +18,14 @@ class JobsPaused(RuntimeError):
     pass
 
 
+class JobRejected(Exception):
+    """A known failure with structured details for a client to resolve."""
+
+    def __init__(self, message: str, result: dict[str, Any]):
+        super().__init__(message)
+        self.result = result
+
+
 @dataclass
 class Job:
     id: str
@@ -106,6 +114,11 @@ class JobRunner:
                 job.status = "cancelled"
                 job.error = str(exc)
                 job.message = "Cancelled"
+            except JobRejected as exc:
+                job.status = "failed"
+                job.error = str(exc)
+                job.result = exc.result
+                job.message = "Needs attention"
             except Exception as exc:
                 job.status = "failed"
                 job.error = f"{exc.__class__.__name__}: {exc}"

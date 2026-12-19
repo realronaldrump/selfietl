@@ -12,7 +12,7 @@ from selfietl.api.deps import get_config, get_db
 from selfietl.capture_dates import parse_capture_datetime
 from selfietl.config import AppConfig
 from selfietl.db import Database
-from selfietl.jobs.runner import CancellationRequested, JobsPaused, runner
+from selfietl.jobs.runner import CancellationRequested, JobRejected, JobsPaused, runner
 from selfietl.models import (
     CapturePreviewResponse,
     CaptureResponse,
@@ -110,7 +110,15 @@ async def capture_selfie(
     project_id = _ensure_primary_project(db, config)
 
     def work(progress, cancel_check):
-        return process_single_photo(db, config, project_id, saved_path, progress, cancel_check, captured_at=captured_dt)
+        result = process_single_photo(db, config, project_id, saved_path, progress, cancel_check, captured_at=captured_dt)
+        if result.get("date_conflict"):
+            # Older phone builds discard the queued file on every "done" job.
+            raise JobRejected(
+                f"This photo is already saved on {result['captured_at'][:10]}. "
+                f"To use {result['requested_captured_at'][:10]}, change the saved photo’s date.",
+                result,
+            )
+        return result
 
     try:
         job = runner.start(f"capture:{saved_path.name}", work)
@@ -182,6 +190,7 @@ async def capture_photo_batch(
         succeeded = 0
         failed = 0
         duplicates = 0
+        date_conflicts = 0
         total_steps = max(1, len(saved) * 7)
         for item_index, item in enumerate(saved):
             cancel_check()
@@ -206,6 +215,9 @@ async def capture_photo_batch(
                 )
                 result.update({"index": item["index"], "filename": item["filename"]})
                 results.append(result)
+                if result.get("date_conflict"):
+                    date_conflicts += 1
+                    continue
                 if result.get("duplicate_of"):
                     duplicates += 1
                 succeeded += 1
@@ -227,6 +239,7 @@ async def capture_photo_batch(
             "succeeded": succeeded,
             "failed": failed,
             "duplicates": duplicates,
+            "date_conflicts": date_conflicts,
         }
 
     try:

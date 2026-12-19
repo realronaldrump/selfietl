@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from datetime import datetime
 from pathlib import Path
 
@@ -61,39 +62,87 @@ def patch_photo(
     db: Database = Depends(get_db),
     config: AppConfig = Depends(get_config),
 ):
-    row = db.fetchone("SELECT * FROM photos WHERE hash = ?", (photo_hash,))
-    if row is None:
-        raise HTTPException(status_code=404, detail="Photo not found")
-    skipped = row["skipped"] if payload.skipped is None else int(payload.skipped)
-    user_override = row["user_override"] if payload.user_override is None else int(payload.user_override)
-    skip_reason = payload.skip_reason if "skip_reason" in payload.model_fields_set else row["skip_reason"]
-    captured_at = row["captured_at"]
-    capture_date_changed = False
-    warnings_json = row["warnings_json"] if "warnings_json" in row.keys() else "[]"
-    if payload.skipped is False:
-        user_override = 1
-        skip_reason = None
-    elif payload.skipped is True and skip_reason is None:
-        skip_reason = "user_skipped"
-    if payload.captured_at is not None:
-        parsed = _parse_capture_datetime(payload.captured_at)
-        capture_date_changed = parsed.date() != parse_capture_datetime(row["captured_at"]).date()
-        captured_at = parsed.isoformat(sep=" ")
-        user_override = 1
-        warnings = _parse_warnings(warnings_json)
-        if "captured_at_user_override" not in warnings:
-            warnings.append("captured_at_user_override")
-        warnings_json = json.dumps(warnings)
-    db.execute(
-        "UPDATE photos SET skipped = ?, user_override = ?, skip_reason = ?, captured_at = ?, warnings_json = ? WHERE hash = ?",
-        (skipped, user_override, skip_reason, captured_at, warnings_json, photo_hash),
-    )
+    with db.connect() as conn:
+        # Verify the old date and repair the two days as one catalog edit.
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM photos WHERE hash = ?", (photo_hash,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Photo not found")
+        skipped = row["skipped"] if payload.skipped is None else int(payload.skipped)
+        user_override = row["user_override"] if payload.user_override is None else int(payload.user_override)
+        skip_reason = payload.skip_reason if "skip_reason" in payload.model_fields_set else row["skip_reason"]
+        captured_at = row["captured_at"]
+        capture_date_changed = False
+        warnings_json = row["warnings_json"] if "warnings_json" in row.keys() else "[]"
+        if payload.skipped is False:
+            user_override = 1
+            skip_reason = None
+        elif payload.skipped is True and skip_reason is None:
+            skip_reason = "user_skipped"
+        if payload.captured_at is not None:
+            parsed = _parse_capture_datetime(payload.captured_at)
+            current = parse_capture_datetime(row["captured_at"])
+            if payload.expected_captured_at is not None:
+                expected = _parse_capture_datetime(payload.expected_captured_at)
+                if current != expected:
+                    if current == parsed:
+                        return _photo_response(row)  # Confirmation response was lost.
+                    raise HTTPException(status_code=409, detail="The saved date changed. Check the photo again.")
+            capture_date_changed = parsed.date() != current.date()
+            if (capture_date_changed and payload.skipped is None and not row["user_override"]
+                    and skip_reason == "replaced_by_newer_capture"
+                    and not _active_on_day(conn, photo_hash, parsed)):
+                skipped, skip_reason = 0, None
+            captured_at = parsed.isoformat(sep=" ")
+            user_override = 1
+            warnings = _parse_warnings(warnings_json)
+            if "captured_at_user_override" not in warnings:
+                warnings.append("captured_at_user_override")
+            warnings_json = json.dumps(warnings)
+        conn.execute(
+            "UPDATE photos SET skipped = ?, user_override = ?, skip_reason = ?, captured_at = ?, warnings_json = ? WHERE hash = ?",
+            (skipped, user_override, skip_reason, captured_at, warnings_json, photo_hash),
+        )
+        if capture_date_changed and not row["skipped"]:
+            _restore_displaced_capture(conn, photo_hash, current)
+        updated = conn.execute("SELECT * FROM photos WHERE hash = ?", (photo_hash,)).fetchone()
     if capture_date_changed:
         # The hair comparison image contains a date label. Other derived
         # analyses and exports already fingerprint captured_at for freshness.
         (config.hair_composites_dir / f"{photo_hash}.jpg").unlink(missing_ok=True)
-    updated = db.fetchone("SELECT * FROM photos WHERE hash = ?", (photo_hash,))
     return _photo_response(updated)
+
+
+def _active_on_day(conn: sqlite3.Connection, photo_hash: str, day: datetime) -> bool:
+    return conn.execute(
+        """
+        SELECT 1 FROM photos p JOIN project_photos pp ON pp.photo_hash = p.hash
+        WHERE pp.project_id IN (SELECT project_id FROM project_photos WHERE photo_hash = ?)
+          AND date(p.captured_at) = ? AND p.skipped = 0 LIMIT 1
+        """,
+        (photo_hash, day.date().isoformat()),
+    ).fetchone() is not None
+
+
+def _restore_displaced_capture(conn: sqlite3.Connection, moved_hash: str, old_date: datetime) -> None:
+    if _active_on_day(conn, moved_hash, old_date):
+        return
+    # The last imported take was the one displaced, even if its clock time
+    # was earlier. Never undo an explicit exclusion or a quality decision.
+    candidates = conn.execute(
+        """
+        SELECT p.hash, p.path FROM photos p JOIN project_photos pp ON pp.photo_hash = p.hash
+        WHERE pp.project_id IN (SELECT project_id FROM project_photos WHERE photo_hash = ?)
+          AND date(p.captured_at) = ? AND p.skipped = 1 AND p.user_override = 0
+          AND p.skip_reason = 'replaced_by_newer_capture'
+        ORDER BY pp.added_at DESC, p.captured_at DESC, p.hash
+        """,
+        (moved_hash, old_date.date().isoformat()),
+    )
+    for candidate in candidates:
+        if Path(candidate["path"]).is_file():
+            conn.execute("UPDATE photos SET skipped=0, skip_reason=NULL WHERE hash=?", (candidate["hash"],))
+            return
 
 
 @router.get("/photos/{photo_hash}/thumb")
