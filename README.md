@@ -67,4 +67,6 @@ By default, local data lives under `~/.selfietl`:
 
 Set `SELFIE_TL_HOME=/path/to/data` to use another data directory.
 
+The **Progress → Shape** view compares the lower-face outline over time. It reports the dates, sample counts and uncertainty behind each comparison. See the [face-shape method](docs/face-shape-method.md) for the model, quality filters and limitations.
+
 The **Progress → Hair** view tracks haircut dates and time since the last confirmed haircut, checks each saved selfie for sustained changes, and exports a daily hair-outline video. You can compare masks with the original photos and review before/after evidence for a possible haircut. Analysis runs locally; the segmentation model downloads once on first use. See [the hair analysis method](docs/hair-method.md) for the calculations and their limits.

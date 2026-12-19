@@ -34,7 +34,7 @@ Nearby boundaries are consolidated. Confirmed and dismissed decisions are preser
 
 The elapsed-time counter uses calendar dates, including leap days and daylight-saving transitions. It counts from the latest confirmed, nonfuture haircut. Haircuts can be added before any segmentation is available. Future dates are rejected, and repeated additions of an already confirmed date are idempotent.
 
-Outline change compares median areas from up to three comparable days within 21 days after the confirmed haircut against up to three recent days within 14 days of the latest eligible selfie. Each window needs at least two days and must not overlap. Unsupported comparisons stay unavailable.
+Outline change compares median areas from up to three comparable days within 21 days after the confirmed haircut against up to three recent days within 14 days of the latest eligible selfie. Only finite, positive areas from nonfuture dates count. Each window needs at least two days. If three dates per window would overlap, the first two and last two are used when disjoint. Unsupported comparisons stay unavailable.
 
 Video ranges and exports use the same dates relative to the latest archived selfie. Exports include one selected photo per day, validate ranges and even dimensions, and preserve project-scoped atomic video replacement. Segmentation/source/alignment changes, included photos, and confirmed haircut markers invalidate the video fingerprint. Automatic suggestions and measurement timestamps do not invalidate a completed video. Fresh measurements are reused during rechecks.
 

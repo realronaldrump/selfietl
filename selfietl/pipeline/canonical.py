@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from datetime import date
 from pathlib import Path
 from typing import Callable
 
@@ -330,6 +331,7 @@ def project_stats(db: Database, project_id: int) -> dict:
             eye_open.append(float(row["eye_open_ratio"]))
 
     return {
+        "today": date.today().isoformat(),
         "timeline": timeline,
         "pose": yaw_pitch_roll,
         "eye_open": eye_open,

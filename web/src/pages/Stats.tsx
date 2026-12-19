@@ -20,6 +20,7 @@ import { api, apiUrl, type Project } from "@/api/client";
 import { Badge, Metric, PageFrame, Panel, cn } from "@/components/ui";
 
 type StatsPayload = {
+  today?: string;
   timeline: Array<{ date: string; quality: number | null; skipped: boolean }>;
   pose: Array<{ date: string; yaw: number | null; pitch: number | null; roll: number | null }>;
   eye_open: number[];
@@ -96,7 +97,7 @@ export function Stats({ project }: { project: Project }) {
             <HeroNumber label="Current streak" value={`${view.currentStreakLength}d`} detail={view.currentStreakLabel} />
             <HeroNumber label="Longest streak" value={view.longestStreak ? `${view.longestStreak.length}d` : "-"} detail={view.longestStreak ? streakDateRange(view.longestStreak) : "No streaks yet"} />
             <HeroNumber label="Avg / month" value={view.avgPerMonth.toFixed(1)} />
-            <HeroNumber label="Pose drift" value={formatDegrees(view.avgPoseDrift)} />
+            <HeroNumber label="Saved dates" value={view.savedDates.toLocaleString()} />
           </div>
         </div>
         <div className="h-2 bg-[linear-gradient(90deg,#1F7A75_0%,#C59A2D_48%,#C94F31_100%)]" />
@@ -128,7 +129,7 @@ export function Stats({ project }: { project: Project }) {
               <Tooltip content={<QualityTooltip />} />
               {view.avgQuality != null ? <ReferenceLine y={view.avgQuality} stroke="#C59A2D" strokeDasharray="4 4" strokeOpacity={0.7} /> : null}
               <Area type="monotone" dataKey="quality" fill="#1F7A7520" stroke="none" connectNulls />
-              <Line type="monotone" dataKey="quality" stroke="#1F7A75" strokeWidth={2.4} dot={false} connectNulls />
+              <Line type="monotone" dataKey="quality" stroke="#1F7A75" strokeWidth={2.4} dot={false} connectNulls={false} />
               <Scatter dataKey="flaggedQuality" fill="#C94F31" />
             </ComposedChart>
           </ResponsiveContainer>
@@ -172,18 +173,18 @@ export function Stats({ project }: { project: Project }) {
 
         <ChartPanel
           title="Pose drift"
-          subtitle="Yaw, pitch, and roll over time. Tighter lines usually produce steadier videos."
+          subtitle="Difference from your median pose on each axis. Yaw and pitch are relative scores. Roll is measured in degrees."
         >
           <ResponsiveContainer width="100%" height={280}>
             <LineChart data={view.pose}>
               <CartesianGrid stroke="#1114121c" vertical={false} />
               <XAxis dataKey="label" minTickGap={32} tick={{ fontSize: 11, fill: "#11141299" }} />
-              <YAxis tick={{ fontSize: 11, fill: "#11141299" }} width={34} tickFormatter={(value) => `${value}deg`} />
+              <YAxis tick={{ fontSize: 11, fill: "#11141299" }} width={34} tickFormatter={formatPose} />
               <Tooltip content={<PoseTooltip />} />
               <ReferenceLine y={0} stroke="#111412" strokeOpacity={0.18} />
-              <Line type="monotone" dataKey="yaw" name="Yaw" stroke="#1F7A75" strokeWidth={2} dot={false} connectNulls />
-              <Line type="monotone" dataKey="pitch" name="Pitch" stroke="#C59A2D" strokeWidth={2} dot={false} connectNulls />
-              <Line type="monotone" dataKey="roll" name="Roll" stroke="#C94F31" strokeWidth={2} dot={false} connectNulls />
+              <Line type="monotone" dataKey="yaw" name="Yaw" stroke="#1F7A75" strokeWidth={2} dot={false} connectNulls={false} />
+              <Line type="monotone" dataKey="pitch" name="Pitch" stroke="#C59A2D" strokeWidth={2} dot={false} connectNulls={false} />
+              <Line type="monotone" dataKey="roll" name="Roll" stroke="#C94F31" strokeWidth={2} dot={false} connectNulls={false} />
             </LineChart>
           </ResponsiveContainer>
           <div className="mt-3 flex flex-wrap gap-2 text-xs font-black uppercase tracking-[0.12em]">
@@ -279,7 +280,7 @@ function histogram(values: number[]) {
   return buckets;
 }
 
-function buildStatsView(stats: StatsPayload | undefined, project: Project) {
+export function buildStatsView(stats: StatsPayload | undefined, project: Project) {
   const timelineRaw = stats?.timeline ?? [];
   const poseRaw = stats?.pose ?? [];
   const total = stats?.total ?? project.photo_count;
@@ -293,40 +294,49 @@ function buildStatsView(stats: StatsPayload | undefined, project: Project) {
       ...item,
       label: compactDate(item.date),
       quality: item.skipped ? null : item.quality,
-      flaggedQuality: item.skipped ? item.quality ?? 0.05 : null,
+      flaggedQuality: item.skipped ? item.quality : null,
       fullDate: formatDate(item.date),
       cumulative,
     };
   });
+  const axes = ["yaw", "pitch", "roll"] as const;
+  const centers = axes.map((axis) => {
+    const values = poseRaw.map((item) => item[axis]).filter(isNumber).sort((a, b) => a - b);
+    return values.length ? (values[Math.floor(values.length / 2)] + values[Math.floor((values.length - 1) / 2)]) / 2 : 0;
+  });
   const pose = poseRaw.map((item) => ({
     ...item,
+    yaw: isNumber(item.yaw) ? item.yaw - centers[0] : null,
+    pitch: isNumber(item.pitch) ? item.pitch - centers[1] : null,
+    roll: isNumber(item.roll) ? item.roll - centers[2] : null,
     label: compactDate(item.date),
     fullDate: formatDate(item.date),
   }));
-  const months = (stats?.photos_by_month ?? []).map((item) => ({
-    ...item,
-    label: monthLabel(item.month),
-  }));
+  const counts = new Map((stats?.photos_by_month ?? []).map(({ month, count }) => [month, count]));
+  const keys = [...counts.keys()].sort();
+  const months = [];
+  // Months without captures are part of the calendar and of the average.
+  if (keys.length) {
+    const start = new Date(keys[0] + "-01T00:00:00Z");
+    const end = new Date(keys[keys.length - 1] + "-01T00:00:00Z");
+    for (let cursor = start; cursor <= end; cursor.setUTCMonth(cursor.getUTCMonth() + 1)) {
+      const month = cursor.toISOString().slice(0, 7);
+      months.push({ month, count: counts.get(month) ?? 0, label: monthLabel(month) });
+    }
+  }
   const firstDate = timelineRaw[0]?.date ?? null;
   const lastDate = timelineRaw[timelineRaw.length - 1]?.date ?? null;
   const spanDays = firstDate && lastDate ? Math.max(1, daysBetween(firstDate, lastDate) + 1) : 0;
-  const today = isoDate(new Date());
+  const today = stats?.today ?? isoDate(new Date());
   const yesterday = shiftIsoDay(today, -1);
-  const streakDays = timelineRaw.map((item) => toIsoDay(item.date)).filter((day) => day < today);
+  const streakDays = timelineRaw.map((item) => toIsoDay(item.date)).filter((day) => day <= today);
   const streaks = buildStreaks(streakDays);
   const bestStreaks = [...streaks]
     .sort((a, b) => b.length - a.length || b.end.localeCompare(a.end))
     .slice(0, 3);
   const latestStreak = streaks[streaks.length - 1] ?? null;
-  const currentStreak = latestStreak?.end === yesterday ? latestStreak : null;
+  const currentStreak = latestStreak?.end === today || latestStreak?.end === yesterday ? latestStreak : null;
   const qualityScale = qualityAxisScale(qualityValues);
-  const avgPoseDrift = average(
-    poseRaw.map((item) => {
-      const values = [item.yaw, item.pitch, item.roll].filter(isNumber);
-      return values.length ? average(values.map((value) => Math.abs(value))) : null;
-    }).filter(isNumber),
-  );
-
   return {
     total,
     skipped,
@@ -347,13 +357,13 @@ function buildStatsView(stats: StatsPayload | undefined, project: Project) {
     peakMonthCount: months.reduce((max, item) => Math.max(max, item.count), 0),
     currentStreakLength: currentStreak?.length ?? 0,
     currentStreakLabel: currentStreak
-      ? `${streakDateRange(currentStreak)} through yesterday`
+      ? `${streakDateRange(currentStreak)}`
       : latestStreak
-        ? `Last completed-day selfie ${formatFullDate(latestStreak.end)}`
-        : "No completed-day selfies yet",
+        ? `Last saved selfie ${formatFullDate(latestStreak.end)}`
+        : "No saved selfies yet",
     longestStreak: bestStreaks[0] ?? null,
     bestStreaks,
-    avgPoseDrift,
+    savedDates: new Set(streakDays).size,
   };
 }
 
@@ -373,7 +383,7 @@ function StreaksPanel({
           <h2 className="text-sm font-black uppercase tracking-[0.12em] text-ink/55">Streaks</h2>
           <div className="mt-2 text-3xl font-black text-ink">{currentStreakLength} days</div>
           <p className="mt-1 text-sm font-semibold text-ink/55">Current streak: {currentStreakLabel}</p>
-          <p className="mt-1 text-xs font-bold uppercase tracking-[0.12em] text-ink/40">Today counts tomorrow</p>
+          <p className="mt-1 text-xs font-bold uppercase tracking-[0.12em] text-ink/40">One count per saved date</p>
         </div>
         <Badge tone={currentStreakLength > 0 ? "good" : "warn"}>{currentStreakLength > 0 ? "active" : "paused"}</Badge>
       </div>
@@ -489,9 +499,9 @@ function PoseTooltip({ active, payload }: TooltipProps) {
     <ChartTooltip
       title={item.fullDate}
       lines={[
-        `Yaw ${formatDegrees(item.yaw)}`,
-        `Pitch ${formatDegrees(item.pitch)}`,
-        `Roll ${formatDegrees(item.roll)}`,
+        `Yaw ${formatPose(item.yaw)}`,
+        `Pitch ${formatPose(item.pitch)}`,
+        `Roll ${formatPose(item.roll)}`,
       ]}
     />
   );
@@ -544,8 +554,8 @@ function formatAxisDecimal(value: number) {
   return rounded.toFixed(2).replace(/0+$/, "").replace(/\.$/, "");
 }
 
-function formatDegrees(value: number | null) {
-  return value == null ? "-" : `${Math.round(value)}deg`;
+function formatPose(value: number | null) {
+  return value == null ? "-" : value.toFixed(2);
 }
 
 function compactDate(value: string) {

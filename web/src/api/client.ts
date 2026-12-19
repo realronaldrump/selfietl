@@ -259,6 +259,23 @@ export type FaceShapePoint = {
   };
 };
 
+export type FaceShapeChange = {
+  days: number;
+  a: FaceShapePeriod & { days: number };
+  b: FaceShapePeriod & { days: number };
+  change: number | null;
+  lower: number | null;
+  upper: number | null;
+  direction: "fuller" | "leaner" | "steady" | "unknown";
+  reason?: string | null;
+  confidence: string;
+};
+
+export function preferredChange(summary?: FaceShapeTrend["summary"]) {
+  const usable = summary?.recent?.filter((item) => item.change != null);
+  return usable?.find((item) => item.days === 90) ?? usable?.find((item) => item.days === 30);
+}
+
 export type FaceShapeTrend = {
   status: FaceShapeStatus;
   analysis_version: string;
@@ -287,6 +304,10 @@ export type FaceShapeTrend = {
   summary?: {
     latest_date: string | null;
     latest_index: number | null;
+    latest_lower?: number | null;
+    latest_upper?: number | null;
+    latest_days?: number | null;
+    recent?: FaceShapeChange[];
     change_90d: number | null;
     direction_90d: "fuller" | "leaner" | "steady" | "unknown";
     confidence: "high" | "medium" | "low" | "unavailable";
@@ -316,6 +337,12 @@ export type FaceShapeTrend = {
     landmark_photos?: number;
     measured_photos?: number;
     required?: number;
+  };
+  quality_checks?: {
+    nuisance_correction: string;
+    adjacent_pairs: number;
+    paired_days: number;
+    exclusion_reasons: Record<string, number>;
   };
   points: FaceShapePoint[];
   events: Array<{ date: string; type: "archive_gap" | "capture_profile_change"; label: string }>;
@@ -351,6 +378,9 @@ export type FaceShapeComparison = {
   confidence: "high" | "medium" | "low";
   same_capture_profile: boolean;
   limitations?: string[];
+  explanation?: string | null;
+  change_lower?: number | null;
+  change_upper?: number | null;
   contributions: Array<{ region: string; feature: string; delta: number; kind?: "fullness" | "proportion"; observation?: string }>;
   disclaimer: string;
 };

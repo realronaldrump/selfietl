@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import math
 from datetime import date, timedelta
 
@@ -212,7 +211,9 @@ def test_trends_do_not_bridge_capture_profile_changes(tmp_path):
     points = [point for point in trend["points"] if not point.get("is_break")]
     assert {point["segment"] for point in points} == {0, 1}
     assert any(event["type"] == "capture_profile_change" for event in trend["events"])
-    assert trend["summary"]["direction_90d"] == "steady"
+    # A different camera and two sparsely sampled periods cannot prove stability.
+    assert trend["summary"]["direction_90d"] == "unknown"
+    assert trend["summary"]["change_90d"] is None
     assert trend["statistics"]["observation_days"] == 6
 
 

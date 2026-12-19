@@ -542,7 +542,7 @@ def streak_summary(db: Database, project_id: int, today: date | None = None) -> 
         """,
         (project_id,),
     )
-    days = [row["d"] for row in rows if row["d"]]
+    days = [row["d"] for row in rows if row["d"] and row["d"] <= today.isoformat()]
     day_set = {d for d in days}
     has_today = today.isoformat() in day_set
     streak = 0

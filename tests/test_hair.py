@@ -532,7 +532,8 @@ def test_concurrent_identical_export_requests_share_one_job(tmp_path, monkeypatc
         hold.wait(3)
         return {"ok": True}
     monkeypatch.setattr(api_hair, "render_hair_export", render)
-    runner.jobs.clear(); runner.resume_new_jobs()
+    runner.jobs.clear()
+    runner.resume_new_jobs()
     with TestClient(create_app(config)) as client:
         url = f"/api/projects/{project_id}/hair/export"
         first = client.post(url, json={})
@@ -597,7 +598,9 @@ def test_regional_trim_uses_repeated_side_loss_and_keeps_first_observed_day(tmp_
     after[8:36, 32:76] = True
     after[36:68, 25:40] = True
     after[36:68, 60:75] = True
-    shorter = after.copy(); shorter[36:68, 25:29] = False; shorter[36:68, 71:75] = False
+    shorter = after.copy()
+    shorter[36:68, 25:29] = False
+    shorter[36:68, 71:75] = False
     shifts = [6,-6,10,0,-10,5,-1,10,4,-8,7,0,0,0]
     masks = [np.roll(before, shift, axis=1) for shift in shifts] + [after, shorter, shorter, shorter]
     config, db, project_id = _project(tmp_path, masks)
@@ -618,3 +621,16 @@ def test_confirmed_dates_keep_their_identity_and_gain_matching_photo_evidence(tm
     assert event["source"] == "manual" and event["status"] == "confirmed"
     assert event["event_date"] == "2024-01-07"
     assert json.loads(event["evidence_json"])["after_photo_hash"] == "hair-2"
+
+
+def test_hair_change_needs_valid_nonoverlapping_daily_areas():
+    from selfietl.pipeline.hair import _change_since_haircut
+    rows = [{"captured_at": f"2024-01-{i:02d}", "metrics_json": json.dumps({"area": area}),
+             "camera_make": None, "camera_model": None, "pitch": 1, "yaw": 0}
+            for i, area in enumerate((1, 1, 1.2, 1.2, None, 0), start=1)]
+    cut = {"event_date":"2024-01-01"}
+    assert _change_since_haircut(rows[:3], cut) is None
+    result = _change_since_haircut(rows, cut)
+    assert result["area_change_percent"] == 20
+    assert result["baseline_days"] == result["recent_days"] == 2
+    assert result["latest_date"] == "2024-01-04"

@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { FaceChange } from "@/pages/FaceChange";
+import { FaceChange, contourPath } from "@/pages/FaceChange";
 import type { FaceShapeComparison, FaceShapeTrend, Project } from "@/api/client";
 
 const project: Project = {
@@ -56,11 +56,11 @@ describe("FaceChange", () => {
   it("renders the centered personal index and accessible A/B controls", async () => {
     renderPage();
 
-    expect(await screen.findByText("Your face, changing slowly.")).toBeInTheDocument();
+    expect(await screen.findByText("Fuller-looking over 90 days")).toBeInTheDocument();
     expect(screen.getByText("Personal baseline · 0")).toBeInTheDocument();
     expect(screen.getByLabelText("Period A")).toHaveAttribute("type", "date");
     await waitFor(() => expect(screen.getByLabelText("Period B")).toHaveValue("2024-06-01"));
-    expect(screen.getByText(/not a scale reading/i)).toBeInTheDocument();
+    expect(screen.getByText(/measures appearance in photos/i)).toBeInTheDocument();
     expect(screen.getByText("Jaw looks broader relative to cheeks")).toBeInTheDocument();
     fireEvent.click(screen.getByText("How this was calculated"));
     expect(screen.getByRole("link", { name: "Spreadsheet" })).toHaveAttribute("href", "/api/projects/1/face-shape/export?format=csv");
@@ -68,7 +68,7 @@ describe("FaceChange", () => {
 
   it("switches comparison evidence modes and exposes calibration inputs", async () => {
     renderPage();
-    await screen.findByText(/Period B appears 1.1 index units fuller-like/i);
+    await screen.findByText(/Period B looks fuller than period A/i);
 
     fireEvent.click(screen.getByRole("button", { name: "outline" }));
     expect(screen.getByRole("img", { name: "Overlaid face contours for periods A and B" })).toBeInTheDocument();
@@ -88,6 +88,35 @@ describe("FaceChange", () => {
     renderPage();
     expect(await screen.findByText(/too few days for a reliable shape-change conclusion/)).toBeInTheDocument();
     expect(screen.queryByText(/No clear shape change rises above/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/index change · A to B/)).not.toBeInTheDocument();
+  });
+
+  it("defaults to supported windows, preserves their dates on swap and explains missing evidence", async () => {
+    const recent = [
+      { days: 30, change: 0.08, lower: -0.12, upper: 0.28, direction: "steady", confidence: "medium",
+        a: { start: "2024-02-10", end: "2024-03-01", days: 18 }, b: { start: "2024-05-12", end: "2024-06-01", days: 19 } },
+      { days: 90, change: null, reason: "Camera details changed." },
+    ];
+    const requests: unknown[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init: RequestInit) => {
+      const comparing = String(input).endsWith("/compare");
+      if (comparing) requests.push(JSON.parse(String(init.body)));
+      return new Response(JSON.stringify(comparing ? comparison : { ...trend, summary: { ...trend.summary, recent } }));
+    }));
+    renderPage();
+    expect(await screen.findByText("No clear change over 30 days")).toBeInTheDocument();
+    expect(screen.getByText("Camera details changed.")).toBeInTheDocument();
+    expect(screen.getByText("Range -0.12 to +0.28")).toBeInTheDocument();
+    const a = { start: "2024-02-10", end: "2024-03-01" };
+    const b = { start: "2024-05-12", end: "2024-06-01" };
+    await waitFor(() => expect(requests[requests.length - 1]).toEqual({ a, b }));
+    fireEvent.click(screen.getByText("Swap"));
+    await waitFor(() => expect(requests[requests.length - 1]).toEqual({ a: b, b: a }));
+  });
+
+  it("keeps equal x and y units in the outline comparison", () => {
+    const points: Array<[number, number]> = [[-1, -2], [1, 2]];
+    expect(contourPath(points, points, points)).toBe("M29,8 L71,92 Z");
   });
 
   it("snaps an entered date to the nearest qualifying observation", async () => {

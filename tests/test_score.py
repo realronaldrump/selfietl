@@ -28,3 +28,11 @@ def test_quality_score_penalizes_pose_and_closed_eyes():
     )
 
     assert score.score < 0.6
+
+
+def test_corrupt_inputs_do_not_receive_full_credit():
+    score = compute_quality_score(
+        confidence=float('nan'), yaw=float('inf'), pitch=1, roll=0,
+        eye_open_ratio=float('nan'), landmark_zscore=float('nan'), config=QualityConfig(),
+    )
+    assert score.score == 0

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 from selfietl.config import QualityConfig
@@ -44,7 +45,7 @@ def compute_quality_score(
 
 
 def clamp(value: float, low: float = 0.0, high: float = 1.0) -> float:
-    return max(low, min(high, float(value)))
+    return max(low, min(high, float(value))) if math.isfinite(value) else low
 
 
 def _axis_component(value: float | None, threshold: float) -> float:
@@ -73,6 +74,8 @@ def _eye_component(eye_open_ratio: float | None, config: QualityConfig) -> float
 def _landmark_component(zscore: float | None, config: QualityConfig) -> float:
     if zscore is None:
         return 1.0
+    if not math.isfinite(zscore):
+        return 0.0
     threshold = max(config.landmark_zscore_threshold, 1e-6)
     if zscore <= threshold:
         return 1.0

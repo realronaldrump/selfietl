@@ -244,3 +244,13 @@ def test_streak_counts_saved_dates_independently_of_render_selection(tmp_path):
     summary = streak_summary(db, project, datetime(2026, 5, 8).date())
     assert (summary["has_today"], summary["streak"], summary["longest_streak"], summary["total_days"]) == (True, 3, 3, 1)
     assert streak_summary(db, project, datetime(2026, 5, 9).date())["streak"] == 3
+
+
+def test_future_saved_dates_do_not_extend_longest_streak(tmp_path):
+    config = load_config(tmp_path / "home")
+    db = Database(config.db_path)
+    project = _insert_project(db, config)
+    for day in (7, 8, 9, 10):
+        _insert_active_photo(db, project, f"sample{day}", f"2026-05-{day:02d} 10:00:00")
+    summary = streak_summary(db, project, datetime(2026, 5, 8).date())
+    assert summary["longest_streak"] == summary["streak"] == 2

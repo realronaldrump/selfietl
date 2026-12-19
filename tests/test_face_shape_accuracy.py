@@ -145,11 +145,11 @@ def test_archive_dimensions_override_catalog_dimensions(tmp_path):
 def test_old_profiles_are_rebuilt_and_not_mixed_with_new_features(tmp_path):
     db, project = create_project_with_landmarks(tmp_path, [.9] * 6 + [1.1] * 6)
     shape.recompute_project(db, project)
-    db.execute("UPDATE face_shape_profiles SET algorithm_version='face-shape-v2'")
-    db.execute("UPDATE face_shape_measurements SET algorithm_version='face-shape-v2'")
+    db.execute("UPDATE face_shape_profiles SET algorithm_version='face-shape-v3'")
+    db.execute("UPDATE face_shape_measurements SET algorithm_version='face-shape-v3'")
     assert shape.get_project_trend(db, project)['status'] == 'not_ready'
     shape.recompute_project(db, project)
-    assert shape.get_project_trend(db, project)['analysis_version'] == 'face-shape-v3'
+    assert shape.get_project_trend(db, project)['analysis_version'] == 'face-shape-v4'
 
 
 def test_six_photos_on_one_day_do_not_establish_baseline(tmp_path):
@@ -193,3 +193,195 @@ def test_dependence_widens_uncertainty():
     independent = np.array([1., -1., 1., -1., 1., -1., 1., -1.])
     dependent = np.repeat([1., -1.], 8)
     assert shape._serial_inflation(dependent) > shape._serial_inflation(independent)
+
+
+def _daily_project(tmp_path, values):
+    db, project = create_project_with_landmarks(tmp_path, values)
+    with db.connect() as connection:
+        for i in range(len(values)):
+            day = date(2024, 1, 1) + timedelta(days=i)
+            connection.execute("UPDATE photos SET captured_at=? WHERE hash=?", (f"{day} 10:00:00", f"shape-{i}"))
+    return db, project
+
+
+def test_pitch_is_relative_to_frozen_personal_reference_with_guardrails(tmp_path):
+    db, project = _daily_project(tmp_path, [1.] * 40)
+    db.execute("UPDATE photos SET pitch=12.3")
+    db.execute("UPDATE photos SET pitch=17 WHERE hash='shape-0'")
+    db.execute("UPDATE photos SET pitch=1 WHERE hash='shape-1'")
+    db.execute("UPDATE photos SET skipped=1, user_override=1 WHERE hash='shape-2'")
+    assert shape.recompute_project(db, project)["eligible"] == 37
+    trend = shape.get_project_trend(db, project)
+    assert trend["quality_checks"]["exclusion_reasons"] == {
+        "pitch_too_large": 1, "pitch_outside_personal_range": 1, "skipped": 1,
+    }
+    db.execute("UPDATE photos SET pitch=3")
+    assert shape.recompute_project(db, project)["status"] == "insufficient"
+    assert shape.get_project_trend(db, project)["coverage"]["eligible_days"] == 0
+    assert shape.recompute_project(db, project, rebuild_baseline=True)["eligible"] == 39
+    assert db.fetchone("SELECT skipped FROM photos WHERE hash='shape-2'")[0] == 1
+
+
+def test_small_archive_uses_conservative_gate_and_retires_old_summary(tmp_path):
+    db, project = _daily_project(tmp_path, [1.] * 8)
+    shape.recompute_project(db, project)
+    db.execute("UPDATE photos SET pitch=12.3 WHERE hash IN ('shape-0','shape-1','shape-2')")
+    shape.recompute_project(db, project)
+    report = shape.get_project_trend(db, project)
+    assert report["status"] == "insufficient"
+    assert report["coverage"]["eligible_days"] == 5
+    assert not report["points"]
+
+
+def test_correction_requires_reproducible_within_profile_effect():
+    from selfietl.pipeline.face_correction import adjacent_day_correction
+    n = 240
+    dates = [date(2023, 1, 1) + timedelta(days=i) for i in range(n)]
+    x = np.random.default_rng(42).normal(size=n)
+    time = np.arange(n)
+    y = np.stack([time * .01 + x * .2, time * .04, np.where(time < n // 2, x, -x)], axis=1)
+    poses = np.stack([x, time], axis=1)
+    slopes, pairs = adjacent_day_correction(dates, ["a"] * n, poses, y)
+    assert pairs == 120
+    assert slopes[0, 0] == pytest.approx(.2, abs=.025)
+    assert np.all(slopes[1:, :] == 0)
+    assert np.all(slopes[:, 1] == 0)
+    slopes, pairs = adjacent_day_correction(dates, ["a", "b"] * (n // 2), poses, y)
+    assert pairs == 0 and not slopes.any()
+
+
+def test_recent_windows_and_comparison_use_same_days_and_uncertainty(tmp_path):
+    db, project = _daily_project(tmp_path, [.94] * 40 + [1.06] * 21)
+    shape.recompute_project(db, project)
+    trend = shape.get_project_trend(db, project)
+    recent, ninety, annual = trend["summary"]["recent"]
+    assert recent["days"] == 30 and recent["direction"] == "fuller"
+    assert recent["lower"] > 0
+    assert ninety["change"] is None and annual["change"] is None
+    assert recent["a"]["days"] == recent["b"]["days"] == 21
+    forward = shape.compare_periods(db, project, recent["a"], recent["b"])
+    reverse = shape.compare_periods(db, project, recent["b"], recent["a"])
+    assert forward["delta"] == recent["change"] == -reverse["delta"]
+    assert forward["change_upper"] == recent["upper"] == -reverse["change_lower"]
+    assert forward["contributions"]
+    assert np.median([p["raw_index"] for p in trend["points"]]) == pytest.approx(0, abs=.001)
+
+
+@pytest.mark.parametrize("mismatch, reason", [
+    ("camera_model='other'", "incompatible_capture_profiles"),
+    ("pitch=11", "pose_or_expression_mismatch"),
+    ("quality_score=.46, roll=7, mouth_open_ratio=.11", "low_quality"),
+])
+def test_unmatched_windows_cannot_claim_change_or_regional_insights(tmp_path, mismatch, reason):
+    db, project = _daily_project(tmp_path, [.96] * 30 + [1.04] * 21)
+    db.execute(f"UPDATE photos SET {mismatch} WHERE captured_at >= '2024-01-31'")
+    shape.recompute_project(db, project)
+    trend = shape.get_project_trend(db, project)
+    recent = trend["summary"]["recent"][0]
+    assert recent["change"] is None and recent["reason"]
+    result = shape.compare_periods(db, project, recent["a"], recent["b"])
+    assert reason in result["limitations"]
+    assert not result["contributions"]
+    assert result["change_lower"] is None
+    assert result["confidence"] == "low"
+
+
+def test_overlapping_periods_and_framing_shift_are_disclosed(tmp_path):
+    db, project = _daily_project(tmp_path, [.94] * 15 + [1.06] * 15)
+    for row in db.fetchall("SELECT landmarks_path FROM photos WHERE captured_at >= '2024-01-16'"):
+        pts = synthetic_landmarks(1.06)
+        pts[:, :2] = .5 + (pts[:, :2] - .5) * .8
+        np.savez_compressed(row[0], landmarks=pts)
+    shape.recompute_project(db, project)
+    result = shape.compare_periods(db, project, {"start":"2024-01-01", "end":"2024-01-16"},
+                                   {"start":"2024-01-16", "end":"2024-01-30"})
+    assert "overlapping_periods" in result["limitations"]
+    assert "framing_mismatch" in result["limitations"]
+    assert result["conclusion"] == "no_clear_change" and not result["contributions"]
+
+
+def test_sparse_end_never_reports_previous_camera_as_current(tmp_path):
+    db, project = _daily_project(tmp_path, [1.] * 80)
+    db.execute("UPDATE photos SET camera_model='new' WHERE hash='shape-79'")
+    shape.recompute_project(db, project)
+    trend = shape.get_project_trend(db, project)
+    assert trend["summary"]["latest_index"] is None
+    assert trend["statistics"]["end"] == "2024-03-19"
+    assert trend["statistics"]["end"] in trend["insights"][0]["detail"]
+
+
+def test_cancelled_recompute_is_atomic_and_stale_export_is_blocked(tmp_path):
+    db, project = _daily_project(tmp_path, [1.] * 10)
+    shape.recompute_project(db, project)
+    initial = db.fetchall("SELECT computed_at FROM face_shape_measurements")
+    db.execute("UPDATE photos SET quality_score=.5")
+    with pytest.raises(ValueError, match="not ready"):
+        shape.export_project_analysis(db, project)
+    def cancel(stage, index, total, message):
+        if index == 3:
+            raise RuntimeError("cancelled")
+    with pytest.raises(RuntimeError, match="cancelled"):
+        shape.recompute_project(db, project, progress=cancel)
+    assert db.fetchall("SELECT computed_at FROM face_shape_measurements") == initial
+    assert shape.get_project_trend(db, project)["status"] == "stale"
+
+
+def test_distant_endpoint_outlier_does_not_anchor_the_fit():
+    start = date(2024, 1, 1)
+    local = [{"day": start + timedelta(days=i), "index": i * .01} for i in range(15)]
+    local.append({"day": start + timedelta(days=33), "index": 10.})
+    estimate, _ = shape._local_robust_estimate(local, local[-1]["day"])
+    assert estimate == pytest.approx(.33, abs=.1)
+
+
+def test_smooth_drift_is_not_a_step():
+    start = date(2023, 1, 1)
+    daily = [{"day": start + timedelta(days=i), "date": str(start + timedelta(days=i)),
+              "index": .01 * i} for i in range(200)]
+    assert shape._possible_change_point(daily) is None
+
+
+def test_reference_variability_protects_against_unusually_quiet_short_windows():
+    # The two periods look tightly clustered but this camera has much more
+    # day-to-day variation elsewhere. The comparison must allow for that.
+    start = date(2024, 1, 1)
+    rng = np.random.default_rng(876)
+    daily = [{"day": start + timedelta(days=i), "date": str(start + timedelta(days=i)),
+              "index": value, "components": np.zeros(len(shape.FEATURE_NAMES)),
+              "capture_profile": "a"} for i, value in enumerate(rng.normal(0, .5, 200))]
+    for d in daily[:10]:
+        d["index"] = .4
+    for d in daily[-10:]:
+        d["index"] = 0.
+    repeatability = shape._repeatability_by_profile(daily)
+    sigma, rho = repeatability["a"]
+    assert shape._difference_uncertainty(daily[:10], daily[-10:])[0] < .4
+    floor = shape._comparison_floors((sigma, rho), 10, 10)[0]
+    assert floor > .4
+    assert shape._comparison_floors((sigma, np.full_like(rho, .8)), 10, 10)[0] > floor
+    assert shape._comparison_floors((sigma, rho), 21, 21)[0] < floor
+    assert shape._repeatability_by_profile(daily[:15]) == {}
+
+
+def test_typical_daily_difference_uses_matching_adjacent_dates_only():
+    start = date(2024, 1, 1)
+    daily = [{"day": start + timedelta(days=i), "date": str(start + timedelta(days=i)),
+              "index": i * .2, "capture_profile": "a"} for i in range(110)]
+    daily[-4]["capture_profile"] = "other"
+    daily[-4]["index"] = 99
+    del daily[-9]
+    insight = shape._recent_variation(daily)
+    assert "0.20" in insight["title"]
+    assert "85 consecutive-day pairs" in insight["detail"]
+    assert shape._recent_variation(daily[-5:]) is None
+
+
+def test_cropped_lower_contour_is_excluded_without_changing_selection(tmp_path):
+    db, project = create_project_with_landmarks(tmp_path, [1.] * 8)
+    path = db.fetchone("SELECT landmarks_path FROM photos WHERE hash='shape-0'")[0]
+    points = synthetic_landmarks()
+    points[152, 1] = 1.03
+    np.savez_compressed(path, landmarks=points)
+    assert shape.recompute_project(db, project)["eligible"] == 7
+    assert shape.get_project_trend(db, project)["quality_checks"]["exclusion_reasons"] == {"cropped_lower_face": 1}
+    assert db.fetchone("SELECT SUM(skipped) FROM photos")[0] == 0

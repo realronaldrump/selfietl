@@ -12,7 +12,7 @@ import {
   ScanFace,
   Sparkles,
 } from "lucide-react";
-import { api, apiUrl, renderPlaybackUrl, renderPosterUrl, type TodayResponse } from "@/api/client";
+import { api, apiUrl, preferredChange, renderPlaybackUrl, renderPosterUrl, type TodayResponse } from "@/api/client";
 import { Badge, Button, PageFrame, Panel, cn } from "@/components/ui";
 
 export type TodayPageAction = "capture" | "video" | "timeline" | "shape" | "settings" | "review";
@@ -33,6 +33,8 @@ export function Today({ onAction }: { onAction: (action: TodayPageAction) => voi
     staleTime: 30_000,
   });
 
+  const summary = faceShapeQuery.data?.status === "ready" ? faceShapeQuery.data.summary : undefined;
+  const recent = preferredChange(summary);
   const greeting = useMemo(() => greetingForNow(), []);
   const todayLabel = useMemo(() => formatLongDate(new Date()), []);
   const nextRunLabel = useMemo(() => (auto ? formatNextRun(auto.next_run_at) : null), [auto]);
@@ -136,7 +138,7 @@ export function Today({ onAction }: { onAction: (action: TodayPageAction) => voi
         <StreakStat icon={<CalendarDays className="h-4 w-4 text-teal" />} label="Total" value={dayCount} suffix={dayCount === 1 ? "day" : "days"} />
       </div>
 
-      {faceShapeQuery.data?.summary?.latest_index != null ? (
+      {summary?.latest_index != null ? (
         <button
           type="button"
           onClick={() => onAction("shape")}
@@ -148,10 +150,10 @@ export function Today({ onAction }: { onAction: (action: TodayPageAction) => voi
                 <ScanFace className="h-4 w-4 text-teal" />
                 Face change
               </div>
-              <div className="mt-2 text-lg font-black">{todayShapeSentence(faceShapeQuery.data.summary.direction_90d)}</div>
-              <div className="mt-1 text-xs font-semibold text-paper/55">90-day change {formatShapeIndex(faceShapeQuery.data.summary.change_90d)} · {faceShapeQuery.data.summary.confidence} reliability</div>
+              <div className="mt-2 text-lg font-black">{todayShapeSentence(recent?.direction ?? summary.direction_90d)}</div>
+              <div className="mt-1 text-xs font-semibold text-paper/55">{recent ? formatShapeIndex(recent.change) + " over " + recent.days + " days" : "As of " + summary.latest_date} · {summary.confidence} reliability</div>
             </div>
-            <div className="font-mono text-4xl font-black tracking-[-0.08em] text-paper">{formatShapeIndex(faceShapeQuery.data.summary.latest_index)}</div>
+            <div className="font-mono text-4xl font-black tracking-[-0.08em] text-paper">{formatShapeIndex(summary.latest_index)}</div>
           </div>
           <div className="h-1.5 bg-[linear-gradient(90deg,#1F7A75_0%,#E7E0CF_50%,#C94F31_100%)]" />
         </button>
@@ -378,12 +380,12 @@ function humanSkipReason(reason: string | null) {
 
 function formatShapeIndex(value: number | null) {
   if (value == null) return "—";
-  return `${value > 0 ? "+" : ""}${value.toFixed(1)}`;
+  return `${value > 0 ? "+" : ""}${value.toFixed(2)}`;
 }
 
 function todayShapeSentence(direction: "fuller" | "leaner" | "steady" | "unknown") {
-  if (direction === "fuller") return "Recently trending fuller-like";
-  if (direction === "leaner") return "Recently trending leaner-like";
+  if (direction === "fuller") return "Fuller-looking lately";
+  if (direction === "leaner") return "Leaner-looking lately";
   if (direction === "steady") return "No clear recent shape change";
   return "Your personal trend is forming";
 }

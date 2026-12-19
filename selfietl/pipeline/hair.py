@@ -677,11 +677,19 @@ def _haircut_payload(row) -> dict[str, Any]:
     return result
 
 
+def _valid_area(row) -> bool:
+    area = _json_dict(row["metrics_json"]).get("area")
+    return isinstance(area, (int, float)) and math.isfinite(area) and area > 0
+
+
 def _change_since_haircut(rows, last_haircut) -> dict[str, Any] | None:
     if not last_haircut or not rows:
         return None
     cut = date.fromisoformat(last_haircut["event_date"])
-    after = [row for row in rows if date.fromisoformat(str(row["captured_at"])[:10]) >= cut]
+    # A missing/zero area is an unusable mask, never a 100% contraction.
+    today = date.today()
+    after = [row for row in rows if cut <= date.fromisoformat(str(row["captured_at"])[:10]) <= today
+             and _valid_area(row)]
     if not after:
         return None
     latest = after[-1]
@@ -689,11 +697,14 @@ def _change_since_haircut(rows, last_haircut) -> dict[str, Any] | None:
     baseline = [row for row in comparable if (date.fromisoformat(str(row["captured_at"])[:10]) - cut).days <= 21][:3]
     latest_date = date.fromisoformat(str(latest["captured_at"])[:10])
     recent = [row for row in comparable if (latest_date - date.fromisoformat(str(row["captured_at"])[:10])).days <= 14][-3:]
-    if len(baseline) < 2 or len(recent) < 2 or str(baseline[-1]["captured_at"]) >= str(recent[0]["captured_at"]):
+    # Use two dates on a side if three would double-count the middle days.
+    if len(baseline) >= 2 and len(recent) >= 2 and baseline[-1]["captured_at"] >= recent[0]["captured_at"]:
+        baseline, recent = baseline[:2], recent[-2:]
+    if len(baseline) < 2 or len(recent) < 2 or baseline[-1]["captured_at"] >= recent[0]["captured_at"]:
         return None
     baseline_area = float(np.median([_json_dict(row["metrics_json"]).get("area", 0) for row in baseline]))
     recent_area = float(np.median([_json_dict(row["metrics_json"]).get("area", 0) for row in recent]))
-    if baseline_area <= 0 or not math.isfinite(baseline_area + recent_area):
+    if baseline_area <= 0 or not math.isfinite(recent_area / baseline_area * 100):
         return None
     return {"area_change_percent": round(100 * (recent_area / baseline_area - 1), 1), "baseline_date": str(baseline[0]["captured_at"])[:10], "latest_date": str(recent[-1]["captured_at"])[:10], "baseline_days": len(baseline), "recent_days": len(recent)}
 
@@ -795,7 +806,7 @@ def _comparison_mask(config: AppConfig, row) -> np.ndarray | None:
 def update_haircut_suggestions(db: Database, config: AppConfig, project_id: int, *, since: date | None = None) -> int:
     rows = _daily_hair_rows([
         row for row in _hair_rows(db, project_id)
-        if row["eligible"] and not _row_alignment_stale(config, row)
+        if row["eligible"] and _valid_area(row) and not _row_alignment_stale(config, row)
         and float(row["hair_quality"]) >= 0.65
         and (since is None or date.fromisoformat(str(row["captured_at"])[:10]) >= since - timedelta(days=21))
     ], included_only=True)
@@ -948,7 +959,8 @@ def project_hair_media_revision(db: Database, config: AppConfig, project_id: int
         for name in (row["path"], row["landmarks_path"], row["aligned_mask_path"], row["canonical_landmarks_path"]):
             path = Path(name) if name else None
             if path and path.exists():
-                stat = path.stat(); digest.update(f"{stat.st_size}|{stat.st_mtime_ns}".encode())
+                stat = path.stat()
+                digest.update(f"{stat.st_size}|{stat.st_mtime_ns}".encode())
     for row in db.fetchall("SELECT DISTINCT event_date FROM haircut_events WHERE project_id = ? AND status = 'confirmed' ORDER BY event_date", (project_id,)):
         digest.update(row["event_date"].encode())
     return digest.hexdigest()
