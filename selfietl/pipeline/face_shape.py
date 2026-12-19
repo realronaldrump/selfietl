@@ -16,10 +16,12 @@ import numpy as np
 from scipy.stats import t as student_t
 
 from selfietl.db import Database
+from selfietl.pipeline import face_matching as matching
 from selfietl.pipeline.face_correction import adjacent_day_correction
 
 
-ALGORITHM_VERSION = "face-shape-v4"
+ALGORITHM_VERSION = "face-shape-v5"
+CROSS_FORMAT_ALLOWANCE = 0.12
 FULLNESS_FEATURE_NAMES = (
     "face_width_height",
     "jaw_cheek_ratio",
@@ -80,6 +82,7 @@ class ScoredObservation:
     mouth_open_ratio: float
     observation_weight: float
     log_framing: float
+    geometry: tuple[float, ...]
 
 
 def measure_photo(db: Database, photo_hash: str) -> dict[str, Any]:
@@ -114,6 +117,11 @@ def _measure_photo(connection: sqlite3.Connection, row: sqlite3.Row) -> dict[str
             eyes = landmarks[[33, 133, 263, 362], :2] * image_size
             spacing = np.linalg.norm(eyes[:2].mean(axis=0) - eyes[2:].mean(axis=0))
             capture_metrics["log_framing"] = math.log(float(spacing / image_size[1]))
+            pixels = landmarks[:, :2] * image_size
+            # Additional checks on pose and expression. No cheek, chin or
+            # jaw landmarks are used to decide which dates are comparable.
+            for name, a, b in (("eye_span", 33, 263), ("nose_width", 98, 327), ("mouth_width", 61, 291)):
+                capture_metrics[name] = float(np.linalg.norm(pixels[a] - pixels[b]) / spacing)
             lower = landmarks[list(LOWER_FACE), :2]
             if np.any((lower < 0) | (lower > 1)):
                 reasons.append("cropped_lower_face")
@@ -419,7 +427,9 @@ def _build_project_trend(
     # A previous camera's last usable estimate must never stand in for today.
     latest = points[-1] if points[-1].get("trend_index") is not None else None
     repeatability = _repeatability_by_profile(daily)
-    recent = [_recent_comparison(observations, daily[-1]["day"], span, repeatability) for span in (30, 90, 365)]
+    isolated = {d["day"] for d in daily if d["context_only"]}
+    recent = [_recent_comparison(observations, daily[-1]["day"], span, repeatability, isolated)
+              for span in (30, 90, 365)]
     ninety = recent[1]
     statistics = _trend_statistics(daily, points)
     possible_shift = _possible_change_point(daily)
@@ -536,6 +546,7 @@ def export_project_analysis(db: Database, project_id: int, format: str = "csv") 
     output = io.StringIO(newline="")
     fieldnames = [
         "date", "raw_index", "trend_index", "lower_95", "upper_95", "confidence",
+        "context_only", "matched_window",
         "sample_count", "capture_profile", "representative_hash", *FEATURE_NAMES,
     ]
     writer = csv.DictWriter(output, fieldnames=fieldnames)
@@ -552,6 +563,8 @@ def export_project_analysis(db: Database, project_id: int, format: str = "csv") 
                 "lower_95": point.get("lower"),
                 "upper_95": point.get("upper"),
                 "confidence": point.get("confidence"),
+                "context_only": point.get("context_only", False),
+                "matched_window": point.get("matched_window", False),
                 "sample_count": point.get("sample_count"),
                 "capture_profile": point.get("capture_profile"),
                 "representative_hash": (point.get("representative") or {}).get("hash"),
@@ -573,31 +586,33 @@ def compare_periods(
     if project_source_revision(db, project_id) != profile["source_revision"]:
         raise ValueError("Recompute face-shape analysis before comparing changed inputs")
     observations = _score_rows(_measurement_rows(db, project_id), profile)
-    return _compare_observations(observations, a, b, _repeatability_by_profile(_daily_observations(observations)))
+    daily = _daily_observations(observations)
+    matching.chart_boundaries(daily)
+    isolated = {d["day"] for d in daily if d["context_only"]}
+    return _compare_observations(observations, a, b, _repeatability_by_profile(daily), isolated)
 
 
 def _compare_observations(
     observations: list[ScoredObservation], a: dict[str, str], b: dict[str, str], repeatability: dict,
+    isolated: set[date] | None = None,
 ) -> dict[str, Any]:
-    period_a = _period_summary(observations, a)
-    period_b = _period_summary(observations, b)
-    delta = float(period_b["index"] - period_a["index"])
-    # A joint interval for the difference, not the sum of two marginal errors.
-    # Resample contiguous days independently within the two periods.
+    def period_summary(period):
+        result = _period_summary(observations, period)
+        if isolated:
+            # Keep isolated alternate-resolution exports as raw dots only
+            # when the rest of the window has sufficient date support.
+            days = result["daily"]
+            kept = [d for d in days if d["day"] not in isolated]
+            if max(5, .8 * len(days)) <= len(kept) < len(days):
+                result = _period_summary(observations, period, kept)
+        return result
+
+    period_a, period_b = period_summary(a), period_summary(b)
+    full_delta = float(period_b["index"] - period_a["index"])
     days_a, days_b = period_a["daily"], period_b["daily"]
-    spread, component_width = _difference_uncertainty(days_a, days_b)
-    margin = np.full(len(FEATURE_NAMES), component_width)
-    same_profile = (
-        len(period_a["capture_profiles"]) == 1
-        and period_a["capture_profiles"] == period_b["capture_profiles"]
-    )
-    reference = repeatability.get(days_a[0]["capture_profile"]) if same_profile else None
-    if reference is not None:
-        floors = _comparison_floors(reference, len(days_a), len(days_b))
-        spread = max(spread, float(floors[0]))
-        margin = np.maximum(margin, floors[1:])
-    threshold = max(0.2, spread)
-    limitations = [] if same_profile else ["incompatible_capture_profiles"]
+    photo_profiles = set(period_a["capture_profiles"] + period_b["capture_profiles"])
+    same_profile = len(photo_profiles) == 1
+    limitations = []
     if max(period_a["start"], period_b["start"]) <= min(period_a["end"], period_b["end"]):
         limitations.append("overlapping_periods")
     if min(len(days_a), len(days_b)) < 3:
@@ -611,17 +626,56 @@ def _compare_observations(
         limitations.append("archive_gap")
     if min(np.median([d["confidence_score"] for d in days]) for days in (days_a, days_b)) < .35:
         limitations.append("low_quality")
+
+    match = None
+    if not same_profile:
+        if not matching.compatible_formats(photo_profiles):
+            limitations.insert(0, "incompatible_capture_profiles")
+        elif not limitations:
+            match = matching.match_days(days_a, days_b)
+            if match is None:
+                limitations.extend(["insufficient_matched_days", "incompatible_capture_profiles"])
+            else:
+                days_a, days_b = match.a, match.b
+                period_a = _period_summary(observations, a, days_a)
+                period_b = _period_summary(observations, b, days_b)
+                # Show an actual matched pair close to both medians. The
+                # scores play no role until after matching is complete.
+                left, right = min(match.pairs, key=lambda pair:
+                                  abs(pair[0]["index"] - period_a["index"])
+                                  + abs(pair[1]["index"] - period_b["index"]))
+                by_hash = {obs.hash: obs for obs in observations}
+                period_a["representative"] = by_hash[left["hash"]]
+                period_b["representative"] = by_hash[right["hash"]]
+
+    delta = float(period_b["index"] - period_a["index"])
+    spread, component_width = _difference_uncertainty(days_a, days_b)
+    margin = np.full(len(FEATURE_NAMES), component_width)
+    for name in photo_profiles:
+        if name in repeatability:
+            floors = _comparison_floors(repeatability[name], len(days_a), len(days_b))
+            spread = max(spread, float(floors[0]))
+            margin = np.maximum(margin, floors[1:])
+    if match:
+        # Account for selection sensitivity and residual detector differences.
+        # The crop allowance is systematic and does not shrink with sample size.
+        spread += abs(delta - full_delta) + CROSS_FORMAT_ALLOWANCE
+    threshold = max(.2, spread)
     if limitations or abs(delta) <= threshold:
         conclusion = "no_clear_change"
     else:
         conclusion = "fuller" if delta > 0 else "leaner"
     confidence = _combined_confidence(period_a["confidence"], period_b["confidence"], not limitations)
+    if match and confidence == "high":
+        confidence = "medium"
     if spread > .90:
         confidence = "low"
     elif spread > .45 and confidence == "high":
         confidence = "medium"
+    if match and confidence == "low":
+        conclusion = "no_clear_change"
     contributions = []
-    if not limitations and min(len(days_a), len(days_b)) >= 5:
+    if same_profile and not limitations and min(len(days_a), len(days_b)) >= 5:
         for index, name in enumerate(FEATURE_NAMES):
             diff = float(period_b["components"][index] - period_a["components"][index])
             if abs(diff) <= max(.45, margin[index]):
@@ -644,6 +698,9 @@ def _compare_observations(
         "conclusion": conclusion,
         "confidence": confidence,
         "same_capture_profile": same_profile,
+        "comparison_method": "unavailable" if limitations else "matched_days" if match else "same_profile",
+        "matched_days": match.count if match else None,
+        "match_note": _match_note(photo_profiles, match) if match else None,
         "limitations": limitations,
         "contributions": sorted(contributions, key=lambda item: abs(item["delta"]), reverse=True),
         "disclaimer": "Face Shape Index describes appearance in photos. It cannot measure weight.",
@@ -723,9 +780,21 @@ def _difference_uncertainty(before: list, after: list) -> tuple[float, float]:
     return max(.12, abs(float(low)), abs(float(high))), float(widths)
 
 
+def _match_note(profiles: set[str], match: matching.Match) -> str:
+    formats = [matching.capture(name) for name in profiles]
+    sizes = sorted({fmt.dimensions for fmt in formats}, reverse=True)
+    setup = f"Image sizes {' and '.join(sizes)}." if len(sizes) > 1 else "Camera tags changed."
+    caveat = " The lens could not be verified." if any(fmt.model == "unknown" for fmt in formats) else ""
+    framing_gap = np.median([abs(math.exp(a["pose"][4]) - math.exp(b["pose"][4])) for a, b in match.pairs])
+    return (f"{match.count} pairs matched on pose, expression and framing. {setup} "
+            f"Typical eye spacing differed by {framing_gap * 100:.2f}% of image height."
+            f"{caveat} The range includes extra uncertainty.")
+
+
 def _limitation_message(limitations: list[str]) -> str | None:
     messages = {
-        "incompatible_capture_profiles": "Camera details or image dimensions changed. Use two periods with the same capture setup.",
+        "incompatible_capture_profiles": "The recorded cameras or image heights differ too much to compare these periods.",
+        "insufficient_matched_days": "Too few days match in pose, expression and framing across these capture settings.",
         "overlapping_periods": "These dates share selfies. Choose two separate windows.",
         "insufficient_distinct_days": "Each period needs more distinct selfie days.",
         "pose_or_expression_mismatch": "Head angle or expression differs between periods. Keep your head level and expression relaxed.",
@@ -736,7 +805,9 @@ def _limitation_message(limitations: list[str]) -> str | None:
     return messages[limitations[0]] if limitations else None
 
 
-def _recent_comparison(observations: list[ScoredObservation], end: date, span: int, repeatability: dict) -> dict:
+def _recent_comparison(
+    observations: list[ScoredObservation], end: date, span: int, repeatability: dict, isolated: set[date],
+) -> dict:
     def window(last: date) -> dict:
         first = last - timedelta(days=20)
         days = {item.day for item in observations if first <= item.day <= last}
@@ -750,13 +821,17 @@ def _recent_comparison(observations: list[ScoredObservation], end: date, span: i
     }
     if min(a["days"], b["days"]) < 5 or min(a["span"], b["span"]) < 7:
         return {**result, "reason": "Each 21-day window needs five clear dates spanning at least a week."}
-    report = _compare_observations(observations, a, b, repeatability)
+    report = _compare_observations(observations, a, b, repeatability, isolated)
     if report["limitations"]:
         return {**result, "reason": report["explanation"]}
+    for key in ("a", "b"):
+        result[key]["used_days"] = report[key]["distinct_days"]
     return {
         **result,
         "change": report["delta"], "lower": report["change_lower"], "upper": report["change_upper"],
         "confidence": report["confidence"], "reason": None,
+        "comparison_method": report["comparison_method"], "matched_days": report["matched_days"],
+        "match_note": report["match_note"],
         "direction": "steady" if report["conclusion"] == "no_clear_change" else report["conclusion"],
         "feature": report["contributions"][0]["observation"] if report["contributions"] else None,
     }
@@ -888,12 +963,7 @@ def _build_profile(rows: list[Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     matrix = np.asarray(matrix)
     nuisance = np.asarray(nuisance)
     capture_profiles = [str(row["capture_profile"]) for row in daily_rows]
-    # Relative framing is meaningful within a camera/format only. Bound the
-    # adjustment to typical retake-sized differences even in a large archive.
-    framing_centers = {
-        name: float(np.median(nuisance[np.asarray(capture_profiles) == name, -1]))
-        for name in set(capture_profiles)
-    }
+    framing_centers = matching.framing_centers(capture_profiles, nuisance[:, -1])
     nuisance[:, -1] -= [framing_centers[name] for name in capture_profiles]
     nuisance_center = np.median(nuisance, axis=0)
     nuisance_center[-1] = 0.0
@@ -1039,7 +1109,18 @@ def _score_rows(rows: list[Any], profile: dict[str, Any], ignore_calibration: bo
         raw = np.asarray(_row_features(row), dtype=np.float64)
         nuisance = np.asarray(_row_nuisance(row), dtype=np.float64)
         log_framing = float(nuisance[-1])
-        nuisance[-1] -= correction["framing_centers"].get(row["capture_profile"], log_framing)
+        frame_centers = correction["framing_centers"]
+        frame_center = frame_centers.get(row["capture_profile"])
+        if frame_center is None:
+            # New side crop after baseline freeze. Reuse the existing common
+            # reference only when the known formats do not conflict.
+            related = {name for name in frame_centers
+                       if matching.capture(name).height == matching.capture(row["capture_profile"]).height}
+            frame_center = (float(np.median([frame_centers[name] for name in related]))
+                            if related and matching.compatible_formats(related | {row["capture_profile"]})
+                            else log_framing)
+        nuisance[-1] -= frame_center
+        metrics = json.loads(row["metrics_json"])
         supported_nuisance = np.clip(nuisance, correction.get("nuisance_min", nuisance), correction.get("nuisance_max", nuisance))
         corrected = raw - slopes @ (supported_nuisance - nuisance_center)
         corrected -= np.asarray(capture_offsets.get(row["capture_profile"], [0.0] * len(FEATURE_NAMES)), dtype=np.float64)
@@ -1063,6 +1144,7 @@ def _score_rows(rows: list[Any], profile: dict[str, Any], ignore_calibration: bo
                 mouth_open_ratio=_number(row["mouth_open_ratio"]),
                 observation_weight=_observation_weight(row, nuisance_center),
                 log_framing=log_framing,
+                geometry=tuple(metrics.get(key, 0.0) for key in ("eye_span", "nose_width", "mouth_width")),
             )
         )
     return result
@@ -1091,8 +1173,11 @@ def _daily_observations(observations: list[ScoredObservation]) -> list[dict[str,
         components = np.asarray([_weighted_median(component_matrix[:, index], weights) for index in range(len(FEATURE_NAMES))])
         agreement = float(np.median(np.std(component_matrix, axis=0))) if len(items) > 1 else 0.0
         confidence_score = max(0.15, min(1.0, representative.observation_weight * (1.0 - min(agreement, 2.5) / 4)))
+        geometry = np.median([item.geometry for item in items], axis=0)
         result.append(
             {
+                "geometry_valid": bool(np.all(np.isfinite(geometry)) and np.all(geometry > 0)),
+                "geometry": np.log(np.maximum(geometry, 1e-8)),
                 "date": day.isoformat(),
                 "day": day,
                 "index": index,
@@ -1109,31 +1194,18 @@ def _daily_observations(observations: list[ScoredObservation]) -> list[dict[str,
 
 def _trend_points(daily: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     points: list[dict[str, Any]] = []
-    events: list[dict[str, Any]] = []
-    segment = 0
+    events = matching.chart_boundaries(daily)
     segments = defaultdict(list)
-    segment_previous: dict[str, Any] | None = None
-    for candidate in daily:
-        if segment_previous is not None:
-            gap = (candidate["day"] - segment_previous["day"]).days
-            if gap > 120 or candidate["capture_profile"] != segment_previous["capture_profile"]:
-                segment += 1
-        candidate["segment"] = segment
-        segments[segment].append(candidate)
-        segment_previous = candidate
-    previous: dict[str, Any] | None = None
     for item in daily:
-        if previous is not None:
+        if not item["context_only"]:
+            segments[item["chart_segment"]].append(item)
+    previous = None
+    for item in daily:
+        if previous and previous["chart_segment"] != item["chart_segment"]:
             gap_days = (item["day"] - previous["day"]).days
-            profile_changed = item["capture_profile"] != previous["capture_profile"]
-            if gap_days > 120 or profile_changed:
-                midpoint = previous["day"] + timedelta(days=max(1, gap_days // 2))
-                if gap_days > 120:
-                    events.append({"date": item["date"], "type": "archive_gap", "label": f"No reliable observations for {gap_days - 1} days"})
-                if profile_changed:
-                    events.append({"date": item["date"], "type": "capture_profile_change", "label": "Capture source changed"})
-                points.append({"date": midpoint.isoformat(), "is_break": True, "trend_index": None, "lower": None, "upper": None})
-        segment_daily = segments[item["segment"]]
+            midpoint = previous["day"] + timedelta(days=max(1, gap_days // 2))
+            points.append({"date": midpoint.isoformat(), "is_break": True, "trend_index": None, "lower": None, "upper": None})
+        segment_daily = segments[item["chart_segment"]]
         local = [candidate for candidate in segment_daily if abs((candidate["day"] - item["day"]).days) <= 45]
         if len(local) < 4:
             nearby = sorted(segment_daily, key=lambda candidate: abs((candidate["day"] - item["day"]).days))
@@ -1147,6 +1219,8 @@ def _trend_points(daily: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], li
         window_start = window_end = item["date"]
         if len(local) >= 3 and _effective_sample_size(_temporal_weights(local, item["day"])) >= 2.5:
             trend, uncertainty = _local_robust_estimate(local, item["day"])
+            if len({d["capture_profile"] for d in local}) > 1:
+                uncertainty += CROSS_FORMAT_ALLOWANCE
             if uncertainty > 1.5:
                 # An interval wider than three index units is too diffuse for
                 # a sustained reading. Keep the raw point and its date.
@@ -1187,7 +1261,9 @@ def _trend_points(daily: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], li
                     "aligned_url": f"/api/photos/{item['hash']}/aligned",
                 },
                 "capture_profile": item["capture_profile"],
-                "segment": item["segment"],
+                "segment": item["chart_segment"],
+                "context_only": item["context_only"],
+                "matched_window": len({d["capture_profile"] for d in local}) > 1,
                 "components": component_trends,
             }
         )
@@ -1527,12 +1603,17 @@ def _component_insight(feature: str, delta: float) -> dict[str, str]:
     return {"kind": "shape", "title": title, "detail": FEATURE_LABELS[feature]}
 
 
-def _period_summary(observations: list[ScoredObservation], period: dict[str, str]) -> dict[str, Any]:
+def _period_summary(
+    observations: list[ScoredObservation], period: dict[str, str], matched: list[dict] | None = None,
+) -> dict[str, Any]:
     start, end = _validated_period(period)
     items = [item for item in observations if start <= item.day <= end]
     if not items:
         raise ValueError(f"No eligible selfies between {start.isoformat()} and {end.isoformat()}")
-    daily = _daily_observations(items)
+    if matched is not None:
+        dates = {d["day"] for d in matched}
+        items = [item for item in items if item.day in dates]
+    daily = matched if matched is not None else _daily_observations(items)
     values = np.asarray([item["index"] for item in daily], dtype=np.float64)
     index = float(np.median(values))
     uncertainty = _median_interval_half_width(values)
@@ -1541,7 +1622,7 @@ def _period_summary(observations: list[ScoredObservation], period: dict[str, str
                          key=lambda item: (abs(item.index - index), -item.observation_weight))
     contour = np.median(np.stack([by_hash[item["hash"]].contour for item in daily]), axis=0)
     components = np.median(np.stack([item["components"] for item in daily]), axis=0)
-    profiles = sorted({item.capture_profile for item in items})
+    profiles = sorted({d["capture_profile"] for d in daily})
     median_quality = float(np.median([item["confidence_score"] for item in daily]))
     confidence = "low"
     if len(daily) >= 8 and uncertainty <= 0.45 and len(profiles) == 1 and median_quality >= .65:

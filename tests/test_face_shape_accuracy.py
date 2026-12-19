@@ -145,11 +145,11 @@ def test_archive_dimensions_override_catalog_dimensions(tmp_path):
 def test_old_profiles_are_rebuilt_and_not_mixed_with_new_features(tmp_path):
     db, project = create_project_with_landmarks(tmp_path, [.9] * 6 + [1.1] * 6)
     shape.recompute_project(db, project)
-    db.execute("UPDATE face_shape_profiles SET algorithm_version='face-shape-v3'")
-    db.execute("UPDATE face_shape_measurements SET algorithm_version='face-shape-v3'")
+    db.execute("UPDATE face_shape_profiles SET algorithm_version='face-shape-v4'")
+    db.execute("UPDATE face_shape_measurements SET algorithm_version='face-shape-v4'")
     assert shape.get_project_trend(db, project)['status'] == 'not_ready'
     shape.recompute_project(db, project)
-    assert shape.get_project_trend(db, project)['analysis_version'] == 'face-shape-v4'
+    assert shape.get_project_trend(db, project)['analysis_version'] == 'face-shape-v5'
 
 
 def test_six_photos_on_one_day_do_not_establish_baseline(tmp_path):

@@ -248,6 +248,8 @@ export type FaceShapePoint = {
   window_start?: string;
   window_end?: string;
   is_break?: boolean;
+  context_only?: boolean;
+  matched_window?: boolean;
   capture_profile?: string;
   segment?: number;
   components?: Record<string, number>;
@@ -261,8 +263,11 @@ export type FaceShapePoint = {
 
 export type FaceShapeChange = {
   days: number;
-  a: FaceShapePeriod & { days: number };
-  b: FaceShapePeriod & { days: number };
+  a: FaceShapePeriod & { days: number; used_days?: number };
+  b: FaceShapePeriod & { days: number; used_days?: number };
+  comparison_method?: "matched_days" | "same_profile";
+  matched_days?: number | null;
+  match_note?: string | null;
   change: number | null;
   lower: number | null;
   upper: number | null;
@@ -345,7 +350,7 @@ export type FaceShapeTrend = {
     exclusion_reasons: Record<string, number>;
   };
   points: FaceShapePoint[];
-  events: Array<{ date: string; type: "archive_gap" | "capture_profile_change"; label: string }>;
+  events: Array<{ date: string; type: "archive_gap" | "capture_profile_change" | "matched_transition" | "alternate_resolution"; label: string }>;
 };
 
 export type FaceShapePeriod = { start: string; end: string };
@@ -377,6 +382,9 @@ export type FaceShapeComparison = {
   conclusion: "fuller" | "leaner" | "no_clear_change";
   confidence: "high" | "medium" | "low";
   same_capture_profile: boolean;
+  comparison_method?: "matched_days" | "same_profile" | "unavailable";
+  matched_days?: number | null;
+  match_note?: string | null;
   limitations?: string[];
   explanation?: string | null;
   change_lower?: number | null;

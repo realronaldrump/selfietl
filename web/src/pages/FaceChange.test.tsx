@@ -114,6 +114,34 @@ describe("FaceChange", () => {
     await waitFor(() => expect(requests[requests.length - 1]).toEqual({ a: b, b: a }));
   });
 
+  it("shows matched comparisons, separate uncertainty and actual capture changes", async () => {
+    const note = "9 pairs of days matched on pose, expression and framing.";
+    const recent = [90, 365].map((days) => ({
+      days, matched_days: 9, match_note: note, comparison_method: "matched_days",
+      change: -0.42, lower: -0.9, upper: 0.06, direction: "steady", confidence: "medium",
+      a: { start: "2024-01-01", end: "2024-01-21", days: 14 }, b: { start: "2024-05-12", end: "2024-06-01", days: 20 },
+    }));
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const payload = String(input).endsWith("/compare")
+        ? { ...comparison, delta: -0.42, same_capture_profile: false, matched_days: 9, match_note: note, conclusion: "no_clear_change" }
+        : { ...trend, summary: { ...trend.summary, recent },
+          events: [{ date: "2024-03-01", type: "matched_transition", label: "Camera tags stopped appearing" }] };
+      return new Response(JSON.stringify(payload));
+    }));
+    renderPage();
+    expect(await screen.findByText("No clear change over 90 days")).toBeInTheDocument();
+    expect(screen.getAllByText(/9 matched pairs/)).toHaveLength(2);
+    expect(await screen.findByText(/The estimate is lower/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /1 year/ }));
+    expect(screen.getByRole("button", { name: /1 year/ })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByText(/Camera tags stopped appearing/)).toBeInTheDocument();
+    expect(screen.queryByText(/intentionally broken/)).not.toBeInTheDocument();
+    const dots = screen.getByRole("checkbox", { name: "Show daily readings" });
+    expect(dots).not.toBeChecked();
+    fireEvent.click(dots);
+    expect(dots).toBeChecked();
+  });
+
   it("keeps equal x and y units in the outline comparison", () => {
     const points: Array<[number, number]> = [[-1, -2], [1, 2]];
     expect(contourPath(points, points, points)).toBe("M29,8 L71,92 Z");

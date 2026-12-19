@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Activity,
-  AlertTriangle,
   ArrowLeftRight,
   Check,
   CircleGauge,
@@ -17,6 +16,7 @@ import {
   CartesianGrid,
   ComposedChart,
   Line,
+  ReferenceArea,
   ReferenceLine,
   ResponsiveContainer,
   Scatter,
@@ -47,7 +47,8 @@ export function FaceChange({ project }: { project?: Project | null }) {
   const activeProject = project === undefined ? projectsQuery.data?.[0] ?? null : project;
   const queryClient = useQueryClient();
   const recomputeAttempt = useRef<string | null>(null);
-  const [range, setRange] = useState<Range>("all");
+  const [range, setRange] = useState<Range>("1y");
+  const [showDaily, setShowDaily] = useState(false);
   const [reversed, setReversed] = useState(false);
   const [preset, setPreset] = useState<number | "custom" | null>(null);
   const [activeMarker, setActiveMarker] = useState<ActiveMarker>("b");
@@ -175,7 +176,7 @@ export function FaceChange({ project }: { project?: Project | null }) {
               <Activity className="h-4 w-4 text-teal" />
               <h2 className="font-black text-ink">Face-shape trend</h2>
             </div>
-            <p className="mt-1 text-sm font-semibold text-ink/55">Each dot is one day. The line and shading show the smoothed index and its estimated range. Breaks mark gaps or changes in capture setup.</p>
+            <p className="mt-1 text-sm font-semibold text-ink/55">The line shows the smoothed index. Shading shows its estimated range. The colored bands mark the comparison windows.</p>
           </div>
           <div className="grid grid-cols-3 rounded-md border border-ink/10 bg-bone p-1">
             {(["6m", "1y", "all"] as Range[]).map((item) => (
@@ -210,15 +211,21 @@ export function FaceChange({ project }: { project?: Project | null }) {
                 <XAxis type="number" dataKey="time" scale="time" domain={["dataMin", "dataMax"]} minTickGap={34} tickFormatter={compactDate} tick={{ fontSize: 11, fill: "#11141288" }} />
                 <YAxis width={42} tick={{ fontSize: 11, fill: "#11141288" }} tickFormatter={(value) => Number(value).toFixed(1)} />
                 <Tooltip content={<ShapeTooltip />} />
+                {a ? <ReferenceArea x1={dayTime(a.start)} x2={dayTime(a.end)} fill="#1F7A75" fillOpacity={0.10} /> : null}
+                {b ? <ReferenceArea x1={dayTime(b.start)} x2={dayTime(b.end)} fill="#C94F31" fillOpacity={0.10} /> : null}
                 <ReferenceLine y={0} stroke="#C59A2D" strokeDasharray="5 5" label={{ value: "baseline", fill: "#8B6D23", fontSize: 10 }} />
                 {aDate ? <ReferenceLine x={dayTime(aDate)} stroke="#1F7A75" strokeWidth={2} label={{ value: "A", fill: "#1F7A75", fontWeight: 900 }} /> : null}
                 {bDate ? <ReferenceLine x={dayTime(bDate)} stroke="#C94F31" strokeWidth={2} label={{ value: "B", fill: "#C94F31", fontWeight: 900 }} /> : null}
                 <Area type="linear" dataKey="range" fill="#1F7A7522" stroke="none" connectNulls={false} isAnimationActive={false} />
                 <Line type="linear" dataKey="trend_index" stroke="#202522" strokeWidth={3} dot={false} connectNulls={false} isAnimationActive={false} />
-                <Scatter dataKey="raw_index" fill="#1F7A75" fillOpacity={0.34} />
+                {showDaily ? <Scatter dataKey="raw_index" fill="#1F7A75" fillOpacity={0.3} isAnimationActive={false} /> : null}
               </ComposedChart>
             </ResponsiveContainer>
           </div>
+          <label className="mx-3 flex min-h-11 cursor-pointer items-center gap-2 text-sm font-semibold text-ink/70">
+            <input type="checkbox" className="h-4 w-4 accent-teal" checked={showDaily} onChange={(event) => setShowDaily(event.target.checked)} />
+            Show daily readings
+          </label>
         </div>
 
         <div className="grid gap-3 border-t border-ink/10 bg-bone/60 p-4 md:grid-cols-[1fr_1fr_auto] md:items-end">
@@ -244,7 +251,7 @@ export function FaceChange({ project }: { project?: Project | null }) {
 
       {trend.events.length ? (
         <details className="text-sm font-bold text-ink/60">
-          <summary className="cursor-pointer py-2">Why the line breaks ({trend.events.length} events)</summary>
+          <summary className="cursor-pointer py-2">Capture changes and gaps ({trend.events.length})</summary>
           <EventStrip events={trend.events} />
         </details>
       ) : null}
@@ -269,10 +276,11 @@ function RecentChanges({ changes, selected, select }: { changes: FaceShapeChange
     missing.set(reason, [...(missing.get(reason) ?? []), item.days === 365 ? "1 year" : item.days + " days"]);
   }
   const supported = changes.filter((item) => item.change != null);
+  const note = supported.find((item) => item.days === selected)?.match_note;
   return (
     <Panel>
       <h2 className="font-black text-ink">Changes over time</h2>
-      <p className="mt-1 text-sm font-semibold text-ink/60">Each comparison uses two 21-day medians. The range reflects variation between selfie days.</p>
+      <p className="mt-1 text-sm font-semibold text-ink/60">Each change compares two 21-day medians. When image formats differ, only days with similar poses and framing count.</p>
       <div className="mt-4 grid gap-3 sm:grid-flow-col sm:auto-cols-fr">
         {supported.map((item) => (
           <button key={item.days} type="button" aria-pressed={item.days === selected}
@@ -280,12 +288,17 @@ function RecentChanges({ changes, selected, select }: { changes: FaceShapeChange
             className={cn("flex flex-col rounded-lg border p-3 text-left", item.days === selected ? "border-teal bg-teal/5 ring-1 ring-teal" : "border-ink/10 bg-bone")}>
             <span className="text-xs font-black uppercase tracking-wide text-ink/65">{item.days === 365 ? "1 year" : item.days + " days"}</span>
             <span className="mt-1 font-mono text-2xl font-black text-ink">{formatSigned(item.change)}</span>
-            <span className="text-sm font-bold text-teal">{item.direction === "steady" ? "No clear change" : capitalize(item.direction) + "-looking"}</span>
+            <span className="text-sm font-bold text-teal">{item.direction === "steady" ? (item.matched_days && Math.abs(item.change ?? 0) > 0.2 ? "Direction uncertain" : "No clear change") : capitalize(item.direction) + "-looking"}</span>
             <span className="mt-2 text-xs font-semibold text-ink/60">Range {formatSigned(item.lower)} to {formatSigned(item.upper)}</span>
-            <span className="mt-1 text-xs font-semibold text-ink/60">{item.a.days} vs {item.b.days} clear days</span>
+            <span className="mt-1 text-xs font-semibold text-ink/70">
+              {item.matched_days ? item.matched_days + " matched pairs" : (item.a.used_days ?? item.a.days) + " vs " + (item.b.used_days ?? item.b.days) + " clear days"} · {item.confidence} reliability
+            </span>
           </button>
         ))}
       </div>
+      {note ? (
+        <p className="mt-3 text-xs font-semibold leading-5 text-ink/65">{note}</p>
+      ) : null}
       {[...missing].map(([reason, labels]) => (
         <div key={reason} className="mt-3 text-xs font-semibold leading-5 text-ink/65">
           <strong className="block text-ink">{labels.join(" and ")} unavailable</strong>
@@ -341,6 +354,7 @@ function CompareStage({ comparison, loading, error }: { comparison?: FaceShapeCo
                 </>
               )}
               <p className="mt-4 text-lg font-black leading-7 text-ink">{comparisonSentence(comparison)}</p>
+              {comparison.match_note ? <p className="mt-2 text-sm leading-5 text-ink/70">{comparison.match_note}</p> : null}
               <div className="mt-5 space-y-2">
                 {!comparison.limitations?.length && comparison.contributions.slice(0, 3).map((item) => (
                   <div key={item.feature} className="border-b border-ink/8 pb-2 text-sm">
@@ -483,7 +497,21 @@ function MarkerSelect({ marker, tone, active, value, points, onActivate, onChang
 }
 
 function EventStrip({ events }: { events: Array<{ date: string; type: string; label: string }> }) {
-  return <Panel className="border border-amber/25 bg-amber/10"><div className="flex items-start gap-3"><AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber" /><div><h2 className="text-sm font-black text-ink">Comparison boundaries</h2><div className="mt-1 space-y-1 text-xs font-semibold text-ink/60">{events.map((event, index) => <p key={`${event.date}-${index}`}><strong>{formatFullDate(event.date)}:</strong> {event.label}. The trend is intentionally broken here.</p>)}</div></div></div></Panel>;
+  return (
+    <Panel>
+      <div className="flex items-center gap-2 text-sm font-black text-ink">
+        <Info className="h-4 w-4 text-teal" />Capture history
+      </div>
+      <div className="mt-2 space-y-2 text-xs font-semibold text-ink/70">
+        {[...events].reverse().map((event, index) => (
+          <div key={event.date + index}>
+            <strong className="block text-ink">{formatFullDate(event.date)}</strong>
+            {event.label}{["archive_gap", "capture_profile_change"].includes(event.type) ? " · New trend segment" : ""}
+          </div>
+        ))}
+      </div>
+    </Panel>
+  );
 }
 
 function PeriodLabel({ marker, period, tone }: { marker: string; period: FaceShapeComparePeriod; tone: "teal" | "coral" }) {
@@ -496,7 +524,7 @@ function EvidenceStat({ label, value }: { label: string; value: number }) { retu
 function ShapeTooltip({ active, payload }: { active?: boolean; payload?: Array<{ payload: FaceShapePoint }>; label?: string }) {
   const point = payload?.[0]?.payload;
   if (!active || !point || point.is_break) return null;
-  return <div className="rounded-md border border-ink/10 bg-paper p-3 shadow-xl"><div className="text-xs font-black text-ink">{formatFullDate(point.date)}</div><div className="mt-1 font-mono text-lg font-black text-ink">{formatIndex(point.trend_index)}</div><div className="text-xs font-semibold text-ink/55">Daily {formatIndex(point.raw_index)} · {point.sample_count ?? 0} nearby days</div></div>;
+  return <div className="rounded-md border border-ink/10 bg-paper p-3 shadow-xl"><div className="text-xs font-black text-ink">{formatFullDate(point.date)}</div><div className="mt-1 font-mono text-lg font-black text-ink">{formatIndex(point.trend_index)}</div><div className="text-xs font-semibold text-ink/55">Daily {formatIndex(point.raw_index)} · {point.sample_count ?? 0} nearby days{point.context_only ? " · Excluded from fit" : ""}</div></div>;
 }
 
 function NoProject() { return <PageFrame size="narrow"><Panel><ScanFace className="h-7 w-7 text-teal" /><h1 className="mt-3 text-2xl font-black text-ink">Face Change</h1><p className="mt-2 text-sm font-semibold text-ink/55">Create a project and add selfies before building a personal face-shape trend.</p></Panel></PageFrame>; }
@@ -533,6 +561,9 @@ function summarySentence(direction: string | undefined, days: number) {
 }
 function comparisonSentence(comparison: FaceShapeComparison) {
   if (comparison.limitations?.length) return comparison.explanation ?? "These periods differ in capture conditions or have too few days for a reliable shape-change conclusion.";
+  if (comparison.matched_days && comparison.conclusion === "no_clear_change") {
+    return "The estimate is " + (comparison.delta < 0 ? "lower" : comparison.delta > 0 ? "higher" : "unchanged") + ", but the evidence is too uncertain to establish a sustained change.";
+  }
   if (comparison.conclusion === "no_clear_change") return "No clear shape change rises above the normal variation in these periods.";
   return "Period B looks " + comparison.conclusion + " than period A.";
 }
