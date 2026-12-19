@@ -417,6 +417,16 @@ export type HaircutEvent = {
   };
 };
 
+export type HairAreaChange = {
+  area_change_percent: number;
+  baseline_date: string;
+  baseline_end?: string;
+  recent_start?: string;
+  latest_date: string;
+  baseline_days: number;
+  recent_days: number;
+};
+
 export type HairManifest = {
   status: "not_ready" | "insufficient" | "ready" | "stale";
   analysis_version: string;
@@ -427,7 +437,8 @@ export type HairManifest = {
   haircuts: HaircutEvent[];
   last_haircut: { id: number; event_date: string; days_since: number } | null;
   analysis: { latest_photo_date: string | null; latest_analyzed_date: string | null; updated_at: string | null; pending_photos: number; failed_photos: number };
-  change_since_haircut: { area_change_percent: number; baseline_date: string; latest_date: string; baseline_days: number; recent_days: number } | null;
+  change_since_haircut: HairAreaChange | null;
+  recent_outline_change?: HairAreaChange | null;
   latest_export: {
     id: number;
     status: string;

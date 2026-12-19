@@ -626,7 +626,7 @@ def test_confirmed_dates_keep_their_identity_and_gain_matching_photo_evidence(tm
 def test_hair_change_needs_valid_nonoverlapping_daily_areas():
     from selfietl.pipeline.hair import _change_since_haircut
     rows = [{"captured_at": f"2024-01-{i:02d}", "metrics_json": json.dumps({"area": area}),
-             "camera_make": None, "camera_model": None, "pitch": 1, "yaw": 0}
+             "camera_make": None, "camera_model": None, "width": 100, "height": 120, "pitch": 1, "yaw": 0}
             for i, area in enumerate((1, 1, 1.2, 1.2, None, 0), start=1)]
     cut = {"event_date":"2024-01-01"}
     assert _change_since_haircut(rows[:3], cut) is None
@@ -634,3 +634,24 @@ def test_hair_change_needs_valid_nonoverlapping_daily_areas():
     assert result["area_change_percent"] == 20
     assert result["baseline_days"] == result["recent_days"] == 2
     assert result["latest_date"] == "2024-01-04"
+
+
+def test_hair_area_does_not_bridge_crop_or_missing_camera_metadata():
+    from selfietl.pipeline.hair import _change_since_haircut, _recent_outline_change
+    cut = {"event_date": "2024-01-01"}
+    rows = [{"captured_at": str(date(2024, 1, 1) + timedelta(days=i)), "metrics_json": json.dumps({"area": 2 if i < 60 else 3}),
+             "camera_make": None, "camera_model": None, "width": 900 if i < 30 else 720, "height": 1200,
+             "pitch": 1, "yaw": 0} for i in range(74)]
+    assert _change_since_haircut(rows, cut) is None
+    recent = _recent_outline_change(rows, cut)
+    assert recent["area_change_percent"] == 50
+    assert recent["baseline_days"] == recent["recent_days"] == 14
+    assert recent["baseline_end"] == "2024-02-13"
+    assert recent["recent_start"] == "2024-03-01"
+    assert _recent_outline_change(rows, {"event_date": "2024-02-28"}) is None
+    for row in rows[:30]:
+        row.update(width=720, camera_model="known")
+    assert _change_since_haircut(rows, cut) is None
+    for row in rows:
+        row.update(camera_model="known")
+    assert _change_since_haircut(rows, cut)["area_change_percent"] == 50

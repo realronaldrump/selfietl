@@ -61,6 +61,19 @@ describe("Hair", () => {
     expect(screen.queryByText(/mask confidence|anchored|silhouette changes|one clear beat/i)).not.toBeInTheDocument();
   });
 
+  it("labels the recent fallback separately from change since a haircut", async () => {
+    manifest.last_haircut = { id: 1, event_date: "2026-04-16", days_since: 170 };
+    manifest.recent_outline_change = {
+      area_change_percent: -0.4, baseline_days: 10, recent_days: 11,
+      baseline_date: "2026-08-14", baseline_end: "2026-08-27", recent_start: "2026-09-13", latest_date: "2026-09-26",
+    };
+    renderPage();
+    expect(await screen.findByText("30-day outline change")).toBeInTheDocument();
+    expect(screen.getByText("-0.4%")).toBeInTheDocument();
+    expect(screen.getByText(/10 vs 11 matching days/)).toBeInTheDocument();
+    expect(screen.queryByText("Outline change since haircut")).not.toBeInTheDocument();
+  });
+
   it("excludes a hair frame", async () => {
     renderPage(); await screen.findByRole("heading", { name: "Hair", level: 1 });
     fireEvent.click(screen.getByRole("button", { name: "Exclude this hair frame" }));

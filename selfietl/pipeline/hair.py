@@ -525,7 +525,7 @@ def project_hair_revision(db: Database, config: AppConfig, project_id: int) -> s
     rows = db.fetchall(
         """
         SELECT p.hash, p.captured_at, p.skipped, p.path, p.landmarks_path,
-               p.yaw, p.pitch, p.roll, p.quality_score,
+               p.yaw, p.pitch, p.roll, p.quality_score, p.camera_make, p.camera_model, p.width, p.height,
                m.algorithm_version, m.source_signature, m.alignment_signature,
                m.eligible, m.user_excluded, m.updated_at
         FROM photos p LEFT JOIN hair_measurements m ON p.hash = m.photo_hash
@@ -594,6 +594,7 @@ def get_project_hair(db: Database, config: AppConfig, project_id: int) -> dict[s
             "last_haircut": last_haircut,
             "analysis": analysis,
             "change_since_haircut": None,
+            "recent_outline_change": None,
             "latest_export": None,
         }
     revision = project_hair_revision(db, config, project_id)
@@ -638,6 +639,8 @@ def get_project_hair(db: Database, config: AppConfig, project_id: int) -> dict[s
             "config": export_config,
         }
     included = sum(frame["eligible"] and not frame["excluded"] for frame in frames)
+    measured_days = _daily_hair_rows(successful, included_only=True)
+    since_cut = _change_since_haircut(measured_days, last_haircut)
     return {
         "status": "stale" if stale else "ready",
         "analysis_version": ALGORITHM_VERSION,
@@ -653,7 +656,8 @@ def get_project_hair(db: Database, config: AppConfig, project_id: int) -> dict[s
         "haircuts": haircuts,
         "last_haircut": last_haircut,
         "analysis": analysis,
-        "change_since_haircut": _change_since_haircut(_daily_hair_rows(successful, included_only=True), last_haircut),
+        "change_since_haircut": since_cut,
+        "recent_outline_change": None if since_cut else _recent_outline_change(measured_days, last_haircut),
         "latest_export": latest_export,
     }
 
@@ -693,7 +697,7 @@ def _change_since_haircut(rows, last_haircut) -> dict[str, Any] | None:
     if not after:
         return None
     latest = after[-1]
-    comparable = [row for row in after if _comparable_photos(row, latest)]
+    comparable = [row for row in after if _comparable_area(row, latest)]
     baseline = [row for row in comparable if (date.fromisoformat(str(row["captured_at"])[:10]) - cut).days <= 21][:3]
     latest_date = date.fromisoformat(str(latest["captured_at"])[:10])
     recent = [row for row in comparable if (latest_date - date.fromisoformat(str(row["captured_at"])[:10])).days <= 14][-3:]
@@ -702,11 +706,49 @@ def _change_since_haircut(rows, last_haircut) -> dict[str, Any] | None:
         baseline, recent = baseline[:2], recent[-2:]
     if len(baseline) < 2 or len(recent) < 2 or baseline[-1]["captured_at"] >= recent[0]["captured_at"]:
         return None
+    return _area_change(baseline, recent)
+
+
+def _comparable_area(a, b) -> bool:
+    # A missing camera tag cannot establish equivalence with a known camera.
+    # Longitudinal area estimates also require matching crop dimensions.
+    return _comparable_photos(a, b) and all(
+        str(a[key] or "").strip().casefold() == str(b[key] or "").strip().casefold()
+        for key in ("camera_make", "camera_model", "width", "height")
+    )
+
+
+def _recent_outline_change(rows, last_haircut) -> dict[str, Any] | None:
+    today = date.today()
+    cut = date.fromisoformat(last_haircut["event_date"]) if last_haircut else date.min
+    valid = [(date.fromisoformat(str(row["captured_at"])[:10]), row) for row in rows if _valid_area(row)]
+    valid = [(day, row) for day, row in valid if cut <= day <= today]
+    if not valid:
+        return None
+    end, latest = valid[-1]
+    windows = []
+    for last in (end - timedelta(days=30), end):
+        matches = [(day, row) for day, row in valid if 0 <= (last - day).days < 14 and _comparable_area(row, latest)]
+        if len(matches) < 5 or (matches[-1][0] - matches[0][0]).days < 7:
+            return None
+        windows.append([row for _, row in matches])
+    return _area_change(*windows)
+
+
+def _area_change(baseline, recent) -> dict[str, Any] | None:
     baseline_area = float(np.median([_json_dict(row["metrics_json"]).get("area", 0) for row in baseline]))
     recent_area = float(np.median([_json_dict(row["metrics_json"]).get("area", 0) for row in recent]))
     if baseline_area <= 0 or not math.isfinite(recent_area / baseline_area * 100):
         return None
-    return {"area_change_percent": round(100 * (recent_area / baseline_area - 1), 1), "baseline_date": str(baseline[0]["captured_at"])[:10], "latest_date": str(recent[-1]["captured_at"])[:10], "baseline_days": len(baseline), "recent_days": len(recent)}
+    return {
+        "area_change_percent": round(100 * (recent_area / baseline_area - 1), 1),
+        "baseline_date": str(baseline[0]["captured_at"])[:10],
+        "baseline_end": str(baseline[-1]["captured_at"])[:10],
+        "recent_start": str(recent[0]["captured_at"])[:10],
+        "latest_date": str(recent[-1]["captured_at"])[:10],
+        "baseline_days": len(baseline),
+        "recent_days": len(recent),
+    }
 
 
 def canonical_face_outline(canonical_path: str | None) -> list[list[float]]:
@@ -1253,7 +1295,7 @@ def _hair_rows(db: Database, project_id: int, include_excluded: bool = False):
     return db.fetchall(
         f"""
         SELECT p.hash, p.path, p.landmarks_path, p.captured_at, p.skipped, pr.canonical_landmarks_path,
-               p.camera_make, p.camera_model, p.yaw, p.pitch, p.roll,
+               p.camera_make, p.camera_model, p.width, p.height, p.yaw, p.pitch, p.roll,
                m.algorithm_version, m.source_signature, m.computed_at, m.eligible, m.user_excluded,
                m.aligned_mask_path, m.alignment_signature, m.metrics_json,
                m.quality_score AS hair_quality, m.reasons_json, m.updated_at

@@ -175,14 +175,29 @@ export function Hair({ project }: { project?: Project | null }) {
 function HairSummary({ manifest, today }: { manifest: HairManifest; today: string }) {
   const cut = manifest.last_haircut;
   const elapsed = cut ? daysBetween(cut.event_date, today) : null;
-  const change = manifest.change_since_haircut;
+  const change = manifest.change_since_haircut ?? manifest.recent_outline_change;
+  const recent = !manifest.change_since_haircut && Boolean(change);
+  const percent = change?.area_change_percent;
   return <div className="grid gap-3 sm:grid-cols-3">
     <Panel><h2 className="text-sm font-semibold text-ink/60">Since last haircut</h2>
       {elapsed !== null ? <><p className="mt-2 text-3xl font-black tracking-tight" data-testid="haircut-elapsed">{elapsed.toLocaleString()} {elapsed === 1 ? "day" : "days"}</p><p className="mt-1 text-sm text-ink/60">{formatDate(cut!.event_date)}</p>{elapsed >= 7 ? <p className="mt-1 text-xs text-ink/45">{Math.floor(elapsed / 7)} {Math.floor(elapsed / 7) === 1 ? "week" : "weeks"}{elapsed % 7 ? `, ${elapsed % 7} ${elapsed % 7 === 1 ? "day" : "days"}` : ""}</p> : null}</>
         : <><p className="mt-2 font-bold">No haircut recorded</p><Button variant="ghost" className="mt-1 px-0" onClick={() => document.getElementById("haircut-date")?.focus()}>Add a date</Button></>}
     </Panel>
     <Panel><h2 className="text-sm font-semibold text-ink/60">Last analyzed selfie</h2><p className="mt-2 text-lg font-bold">{manifest.analysis.latest_analyzed_date ? formatDate(manifest.analysis.latest_analyzed_date) : "None yet"}</p><p className="mt-1 text-sm text-ink/60">{manifest.coverage.included} included days{manifest.analysis.pending_photos ? ` · ${manifest.analysis.pending_photos} pending` : ""}</p></Panel>
-    <Panel><h2 className="text-sm font-semibold text-ink/60">Outline change since haircut</h2><p className="mt-2 text-3xl font-black tracking-tight">{change ? `${change.area_change_percent > 0 ? "+" : ""}${Math.round(change.area_change_percent)}%` : "—"}</p><p className="mt-1 text-xs leading-5 text-ink/55">{change ? `Visible hair area · ${compactDate(change.baseline_date)} to ${compactDate(change.latest_date)}` : "Needs comparable photos after a recorded haircut."}</p></Panel>
+    <Panel>
+      <h2 className="text-sm font-semibold text-ink/60">{recent ? "30-day outline change" : "Outline change since haircut"}</h2>
+      <p className="mt-2 text-3xl font-black tracking-tight">
+        {percent == null ? "—" : (percent > 0 ? "+" : "") + percent.toFixed(1) + "%"}
+      </p>
+      {change ? (
+        <div className="mt-1 space-y-1 text-xs leading-5 text-ink/65">
+          <p>Visible hair area · {change.baseline_days} vs {change.recent_days} matching days</p>
+          <p>{compactDate(change.baseline_date)} – {compactDate(change.baseline_end ?? change.baseline_date)} vs {compactDate(change.recent_start ?? change.latest_date)} – {compactDate(change.latest_date)}</p>
+          {recent && cut ? <p>Too few matching photos near the haircut. Comparing two recent 14-day windows.</p> : null}
+          <p>Styling and lighting can affect the outline.</p>
+        </div>
+      ) : <p className="mt-1 text-xs leading-5 text-ink/60">Needs more photos with matching camera settings and framing.</p>}
+    </Panel>
   </div>;
 }
 
